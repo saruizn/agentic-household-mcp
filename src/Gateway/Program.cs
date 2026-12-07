@@ -1,7 +1,8 @@
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
 using System.Threading.RateLimiting;
 using BuildingBlocks.Infrastructure.Auth;
 using Gateway.Mcp;
-using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol.Protocol;
 
@@ -26,12 +27,24 @@ builder.Services.AddCors(options =>
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-    options.AddFixedWindowLimiter("gateway-default", limiter =>
+    options.AddPolicy("gateway-default", httpContext =>
     {
-        limiter.PermitLimit = 300;
-        limiter.Window = TimeSpan.FromMinutes(1);
-        limiter.QueueLimit = 20;
-        limiter.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+        var userId = httpContext.User.FindFirstValue(JwtRegisteredClaimNames.Sub)
+            ?? httpContext.User.FindFirstValue(ClaimTypes.NameIdentifier);
+
+        var partitionKey = !string.IsNullOrWhiteSpace(userId)
+            ? $"user:{userId}"
+            : $"ip:{httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown"}";
+
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey,
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 120,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 10,
+                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+            });
     });
 });
 
@@ -75,7 +88,7 @@ builder.Services
             Version = "1.0.0",
         };
     })
-    .WithHttpTransport()
+    .WithHttpTransport(options => options.Stateless = true)
     .WithListToolsHandler(async (ctx, ct) =>
     {
         var router = ctx.Services!.GetRequiredService<McpFederationRouter>();
@@ -111,11 +124,11 @@ var app = builder.Build();
 
 app.MapDefaultEndpoints();
 app.UseCors();
-app.UseRateLimiter();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 app.UseAuthentication();
 app.UseAuthorization();
+app.UseRateLimiter();
 
 // Unified public MCP facade aggregating all backend module hosts
 app.MapMcp("/mcp")

@@ -52,44 +52,62 @@ public sealed class OutboxProcessorBackgroundService<TDbContext>(
         var dbContext = scope.ServiceProvider.GetRequiredService<TDbContext>();
         var publisher = scope.ServiceProvider.GetRequiredService<IIntegrationEventPublisher>();
 
-        var pending = await dbContext.OutboxMessages
-            .Where(x => x.ProcessedAtUtc == null)
-            .OrderBy(x => x.OccurredAtUtc)
-            .Take(options.Value.OutboxBatchSize)
-            .ToListAsync(cancellationToken);
+        var entityType = dbContext.Model.FindEntityType(typeof(OutboxMessage))
+            ?? throw new InvalidOperationException("OutboxMessage no está mapeado en el DbContext.");
+        var schema = entityType.GetSchema() ?? "public";
+        var table = entityType.GetTableName() ?? "outbox_messages";
 
-        if (pending.Count == 0)
+        var sql =
+            $"SELECT * FROM \"{schema}\".\"{table}\" " +
+            "WHERE \"ProcessedAtUtc\" IS NULL " +
+            "ORDER BY \"OccurredAtUtc\" " +
+            "LIMIT {0} " +
+            "FOR UPDATE SKIP LOCKED";
+
+        var strategy = dbContext.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
         {
-            return 0;
-        }
+            await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
 
-        var succeeded = 0;
-        foreach (var message in pending)
-        {
-            try
+            var pending = await dbContext.OutboxMessages
+                .FromSqlRaw(sql, options.Value.OutboxBatchSize)
+                .ToListAsync(cancellationToken);
+
+            if (pending.Count == 0)
             {
-                await publisher.PublishAsync(
-                    message.Id,
-                    message.EventType,
-                    message.RoutingKey,
-                    message.PayloadJson,
-                    message.TraceParent,
-                    cancellationToken);
-
-                message.ProcessedAtUtc = clock.UtcNow;
-                message.LastError = null;
-                succeeded++;
+                await transaction.CommitAsync(cancellationToken);
+                return 0;
             }
-            catch (Exception ex)
+
+            var succeeded = 0;
+            foreach (var message in pending)
             {
-                message.RetryCount++;
-                message.LastError = ex.Message.Length > 1900 ? ex.Message[..1900] : ex.Message;
-                LogPublishFailed(logger, message.Id, message.EventType, message.RetryCount, ex);
-            }
-        }
+                try
+                {
+                    await publisher.PublishAsync(
+                        message.Id,
+                        message.EventType,
+                        message.RoutingKey,
+                        message.PayloadJson,
+                        message.TraceParent,
+                        cancellationToken);
 
-        await dbContext.SaveChangesAsync(cancellationToken);
-        return succeeded;
+                    message.ProcessedAtUtc = clock.UtcNow;
+                    message.LastError = null;
+                    succeeded++;
+                }
+                catch (Exception ex)
+                {
+                    message.RetryCount++;
+                    message.LastError = ex.Message.Length > 1900 ? ex.Message[..1900] : ex.Message;
+                    LogPublishFailed(logger, message.Id, message.EventType, message.RetryCount, ex);
+                }
+            }
+
+            await dbContext.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return succeeded;
+        });
     }
 
     private static readonly Action<ILogger, string, Exception?> LogMessagingNotConfigured =

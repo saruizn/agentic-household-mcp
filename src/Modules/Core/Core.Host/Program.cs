@@ -30,7 +30,7 @@ builder.Services
             Version = "1.0.0",
         };
     })
-    .WithHttpTransport()
+    .WithHttpTransport(options => options.Stateless = true)
     .WithTools<CoreMcpTools>()
     .WithResources<CoreMcpResources>();
 

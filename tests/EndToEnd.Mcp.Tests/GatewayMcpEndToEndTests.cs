@@ -95,6 +95,10 @@ public sealed class FullStackMcpFixture : IAsyncLifetime
                 ["Playground__EnableDevTokens"] = "true",
                 ["Services__core-host__http__0"] = coreUrl,
                 ["Services__finance-host__http__0"] = financeUrl,
+                ["ReverseProxy__Routes__coreApi__ClusterId"] = "coreCluster",
+                ["ReverseProxy__Routes__coreApi__Match__Path"] = "/api/core/{**catch-all}",
+                ["ReverseProxy__Routes__financeApi__ClusterId"] = "financeCluster",
+                ["ReverseProxy__Routes__financeApi__Match__Path"] = "/api/finance/{**catch-all}",
                 ["ReverseProxy__Clusters__coreCluster__Destinations__coreHost__Address"] = coreUrl,
                 ["ReverseProxy__Clusters__financeCluster__Destinations__financeHost__Address"] = financeUrl,
             });
