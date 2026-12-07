@@ -656,6 +656,400 @@ public sealed class GatewayMcpEndToEndTests(FullStackMcpFixture fixture) : IClas
             .ShouldBeFalse();
     }
 
+    [Fact]
+    public async Task Scenario7CoreAddOrUpdateNoteRemovalAndAllNegativeRbacAndGovernanceErrorContracts()
+    {
+        var anaJwt = DevJwtTokenGenerator.GenerateToken("e2e-s7-ana", "ana7@example.com", "Ana");
+        var luisJwt = DevJwtTokenGenerator.GenerateToken("e2e-s7-luis", "luis7@example.com", "Luis");
+        var strangerJwt = DevJwtTokenGenerator.GenerateToken("e2e-s7-stranger", "stranger@example.com", "Stranger");
+
+        await using var anaMcp = await CreateMcpClientAsync(anaJwt);
+        await using var luisMcp = await CreateMcpClientAsync(luisJwt);
+        await using var strangerMcp = await CreateMcpClientAsync(strangerJwt);
+
+        // 1) Validation errors: empty idempotencyKey & empty workspace name
+        var emptyKey = await anaMcp.CallToolAsync("create_workspace", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.Empty.ToString(),
+            ["name"] = "Invalido",
+        });
+        AssertMcpErrorCode(emptyKey, "VALIDATION_ERROR");
+
+        var emptyName = await anaMcp.CallToolAsync("create_workspace", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["name"] = "   ",
+        });
+        AssertMcpErrorCode(emptyName, "VALIDATION_ERROR");
+
+        // Create workspace with Ana + Luis
+        var (workspaceId, anaId, members) = await CreateSyncedWorkspaceAsync(anaMcp, "Piso Negative Core", "Ana", LuisOnlyAlias);
+        var luisId = members["Luis"];
+
+        // 2) CU-CORE-02: Idempotent ADD_OR_UPDATE post-creation ("Marta" new, then "  márta  " updates existing without duplicating)
+        var addMarta = await anaMcp.CallToolAsync("upsert_workspace_members", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["operations"] = new object[]
+            {
+                new { action = "ADD_OR_UPDATE", alias = "Marta" },
+                new { action = "ADD_OR_UPDATE", alias = "  márta  " },
+            },
+        });
+        addMarta.IsError.ShouldNotBe(true);
+        var addMartaText = addMarta.Content.OfType<TextContentBlock>().Single().Text;
+        addMartaText.ShouldContain("CREATED_MANAGED");
+        addMartaText.ShouldContain("UPDATED_EXISTING");
+
+        // Verify MemberAddedIntegrationEvent propagated Marta into Finance projection
+        var martaSyncedInFinance = false;
+        for (var i = 0; i < 40; i++)
+        {
+            using var finDoc = await ReadJsonResourceAsync(anaMcp, $"finance://workspaces/{workspaceId}/summary");
+            if (finDoc.RootElement.GetProperty("memberBalances").EnumerateArray()
+                .Any(m => m.GetProperty("alias").GetString()!.Equals("márta", StringComparison.OrdinalIgnoreCase)))
+            {
+                martaSyncedInFinance = true;
+                break;
+            }
+
+            await Task.Delay(150);
+        }
+
+        martaSyncedInFinance.ShouldBeTrue();
+
+        // 3) Invite negative paths: invalid code, already linked target, and double claim
+        var badCode = await luisMcp.CallToolAsync("manage_member_link", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["action"] = "CLAIM_INVITE",
+            ["inviteCode"] = "XXXX-9999",
+        });
+        AssertMcpErrorCode(badCode, "INVITE_NOT_FOUND");
+
+        var inviteLinkedTarget = await anaMcp.CallToolAsync("manage_member_link", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["action"] = "GENERATE_INVITE",
+            ["workspaceId"] = workspaceId.ToString(),
+            ["memberId"] = anaId.ToString(),
+        });
+        AssertMcpErrorCode(inviteLinkedTarget, "MEMBER_ALREADY_LINKED");
+
+        var genLuis = await anaMcp.CallToolAsync("manage_member_link", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["action"] = "GENERATE_INVITE",
+            ["workspaceId"] = workspaceId.ToString(),
+            ["memberId"] = luisId.ToString(),
+        });
+        var luisCode = ExtractStructuredProperty(genLuis, "inviteCode");
+
+        var claimLuis = await luisMcp.CallToolAsync("manage_member_link", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["action"] = "CLAIM_INVITE",
+            ["inviteCode"] = luisCode,
+        });
+        claimLuis.IsError.ShouldNotBe(true);
+
+        var doubleClaim = await strangerMcp.CallToolAsync("manage_member_link", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["action"] = "CLAIM_INVITE",
+            ["inviteCode"] = luisCode,
+        });
+        AssertMcpErrorCode(doubleClaim, "INVITE_ALREADY_CLAIMED");
+
+        // 4) RBAC & Outsider isolation: stranger and non-admin Luis rejected with [FORBIDDEN]
+        using var strangerWs = await ReadJsonResourceAsync(strangerMcp, $"core://workspaces/{workspaceId}");
+        strangerWs.RootElement.GetProperty("error").GetString()!.ShouldContain("[FORBIDDEN]");
+
+        var luisToggleForbidden = await luisMcp.CallToolAsync("update_workspace_context", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["moduleToggles"] = new[] { new { moduleName = "FINANCE", isEnabled = false } },
+        });
+        AssertMcpErrorCode(luisToggleForbidden, "FORBIDDEN");
+
+        var luisArchiveForbidden = await luisMcp.CallToolAsync("upsert_workspace_members", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["operations"] = new[] { new { action = "ARCHIVE", memberId = anaId.ToString() } },
+        });
+        AssertMcpErrorCode(luisArchiveForbidden, "FORBIDDEN");
+
+        // 5) Governance & Context negative paths: disable CORE, missing note, last admin, last linked admin, archived alias conflict
+        var disableCore = await anaMcp.CallToolAsync("update_workspace_context", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["moduleToggles"] = new[] { new { moduleName = "CORE", isEnabled = false } },
+        });
+        AssertMcpErrorCode(disableCore, "CORE_MODULE_CANNOT_BE_DISABLED");
+
+        var removeMissingNote = await anaMcp.CallToolAsync("update_workspace_context", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["noteIdsToRemove"] = new[] { Guid.NewGuid().ToString() },
+        });
+        AssertMcpErrorCode(removeMissingNote, "NOTE_NOT_FOUND");
+
+        // Add note and then delete it via noteIdsToRemove (completes CU-CORE-04 E2E)
+        var addNote = await anaMcp.CallToolAsync("update_workspace_context", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["notesToAdd"] = new[] { new { content = "Nota temporal a borrar" } },
+        });
+        addNote.IsError.ShouldNotBe(true);
+        using var wsWithNote = await ReadJsonResourceAsync(anaMcp, $"core://workspaces/{workspaceId}");
+        var noteId = wsWithNote.RootElement.GetProperty("workspaceNotes")[0].GetProperty("noteId").GetGuid();
+
+        var deleteNote = await anaMcp.CallToolAsync("update_workspace_context", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["noteIdsToRemove"] = new[] { noteId.ToString() },
+        });
+        deleteNote.IsError.ShouldNotBe(true);
+
+        var demoteLastAdmin = await anaMcp.CallToolAsync("upsert_workspace_members", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["operations"] = new[] { new { action = "CHANGE_ROLE", memberId = anaId.ToString(), role = "MEMBER" } },
+        });
+        AssertMcpErrorCode(demoteLastAdmin, "LAST_ADMIN_PROTECTED");
+
+        var unlinkLastLinkedAdmin = await anaMcp.CallToolAsync("upsert_workspace_members", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["operations"] = new[] { new { action = "UNLINK_USER", memberId = anaId.ToString() } },
+        });
+        AssertMcpErrorCode(unlinkLastLinkedAdmin, "LAST_LINKED_ADMIN_PROTECTED");
+
+        // Archive Marta (forceArchive=true) and then try ADD_OR_UPDATE with her alias -> [MEMBER_ARCHIVED]
+        using var wsNow = await ReadJsonResourceAsync(anaMcp, $"core://workspaces/{workspaceId}");
+        var martaId = wsNow.RootElement.GetProperty("members").EnumerateArray()
+            .Single(m => m.GetProperty("alias").GetString()!.Equals("márta", StringComparison.OrdinalIgnoreCase))
+            .GetProperty("memberId").GetGuid();
+
+        (await anaMcp.CallToolAsync("upsert_workspace_members", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["operations"] = new[] { new { action = "ARCHIVE", memberId = martaId.ToString(), forceArchive = true } },
+        })).IsError.ShouldNotBe(true);
+
+        var upsertArchived = await anaMcp.CallToolAsync("upsert_workspace_members", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["operations"] = new[] { new { action = "ADD_OR_UPDATE", alias = "Marta" } },
+        });
+        AssertMcpErrorCode(upsertArchived, "MEMBER_ARCHIVED");
+    }
+
+    [Fact]
+    public async Task Scenario8FinanceAndGatewayNegativePathsReimbursementOverpaymentAndArchivedMemberBlocks()
+    {
+        var anaJwt = DevJwtTokenGenerator.GenerateToken("e2e-s8-ana", "ana8@example.com", "Ana");
+        var strangerJwt = DevJwtTokenGenerator.GenerateToken("e2e-s8-stranger", "stranger8@example.com", "Stranger");
+        await using var anaMcp = await CreateMcpClientAsync(anaJwt);
+        await using var strangerMcp = await CreateMcpClientAsync(strangerJwt);
+
+        // 1) Gateway negative contracts: unknown tool & unknown resource URI scheme
+        var unknownTool = await anaMcp.CallToolAsync("nonexistent_tool", new Dictionary<string, object?>());
+        AssertMcpErrorCode(unknownTool, "TOOL_NOT_FOUND");
+
+        var unknownSchemeRes = await anaMcp.ReadResourceAsync("pantry://workspaces/test");
+        unknownSchemeRes.Contents.OfType<TextResourceContents>().Single().Text.ShouldContain("[RESOURCE_SCHEME_NOT_FOUND]");
+
+        var (workspaceId, anaId, members) = await CreateSyncedWorkspaceAsync(anaMcp, "Piso Negative Finance", "Ana", LuisOnlyAlias);
+        var luisId = members["Luis"];
+
+        // 2) Outsider cannot access Finance summary or record expense -> [FORBIDDEN]
+        using var strangerFin = await ReadJsonResourceAsync(strangerMcp, $"finance://workspaces/{workspaceId}/summary");
+        strangerFin.RootElement.GetProperty("error").GetString()!.ShouldContain("[FORBIDDEN]");
+
+        var strangerExp = await strangerMcp.CallToolAsync("record_expense", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["title"] = "Intruso",
+            ["payers"] = new[] { new { account = anaId.ToString(), amount = 10m } },
+            ["lines"] = new[] { new { description = "Test", amount = 10m, splitMode = "EQUAL" } },
+        });
+        AssertMcpErrorCode(strangerExp, "FORBIDDEN");
+
+        // 3) Record expense, then test CURRENCY_CHANGE_FORBIDDEN, ENTRY_NOT_FOUND, and ENTRY_ALREADY_VOIDED
+        var expRes = await anaMcp.CallToolAsync("record_expense", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["title"] = "Agua",
+            ["payers"] = new[] { new { account = anaId.ToString(), amount = 40m } },
+            ["lines"] = new[] { new { description = "Factura agua", amount = 40m, splitMode = "EQUAL" } },
+        });
+        expRes.IsError.ShouldNotBe(true);
+        var expId = ExtractStructuredProperty(expRes, "expenseId");
+
+        var currencyLock = await anaMcp.CallToolAsync("configure_finance_workspace", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["currency"] = "USD",
+            ["defaultSplitRule"] = "EQUAL",
+        });
+        AssertMcpErrorCode(currencyLock, "CURRENCY_CHANGE_FORBIDDEN");
+
+        var missingEntry = await anaMcp.CallToolAsync("void_or_correct_entry", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["entryId"] = Guid.NewGuid().ToString(),
+            ["reason"] = "No existe",
+        });
+        AssertMcpErrorCode(missingEntry, "ENTRY_NOT_FOUND");
+
+        var firstVoid = await anaMcp.CallToolAsync("void_or_correct_entry", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["entryId"] = expId,
+            ["reason"] = "Anulación de prueba",
+        });
+        firstVoid.IsError.ShouldNotBe(true);
+
+        var doubleVoid = await anaMcp.CallToolAsync("void_or_correct_entry", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["entryId"] = expId,
+            ["reason"] = "Segundo intento",
+        });
+        AssertMcpErrorCode(doubleVoid, "ENTRY_ALREADY_VOIDED");
+
+        // 4) Settlement negative + edge paths: SELF_SETTLEMENT_NOT_ALLOWED, SHARED_POOL -> Member reimbursement, and Overpayment warning
+        var selfSettle = await anaMcp.CallToolAsync("record_settlement", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["settlements"] = new[] { new { fromAccount = anaId.ToString(), toAccount = anaId.ToString(), amount = 25m } },
+        });
+        AssertMcpErrorCode(selfSettle, "SELF_SETTLEMENT_NOT_ALLOWED");
+
+        // Fund SHARED_POOL with 200 EUR, then reimburse 60 EUR from SHARED_POOL -> Ana (CU-FIN-06)
+        (await anaMcp.CallToolAsync("record_settlement", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["settlements"] = new[]
+            {
+                new { fromAccount = anaId.ToString(), toAccount = "SHARED_POOL", amount = 200m, note = "Aporte" },
+                new { fromAccount = "SHARED_POOL", toAccount = anaId.ToString(), amount = 60m, note = "Reembolso súper" },
+            },
+        })).IsError.ShouldNotBe(true);
+
+        using var afterReimb = await ReadJsonResourceAsync(anaMcp, $"finance://workspaces/{workspaceId}/summary");
+        afterReimb.RootElement.GetProperty("sharedPoolBalance").GetDecimal().ShouldBe(140m);
+
+        // Overpayment settlement (Luis owes 0, pays Ana 35 EUR) -> succeeds with non-blocking [ADVERTENCIA]
+        var overpay = await anaMcp.CallToolAsync("record_settlement", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["settlements"] = new[] { new { fromAccount = luisId.ToString(), toAccount = anaId.ToString(), amount = 35m, note = "Adelanto" } },
+        });
+        overpay.IsError.ShouldNotBe(true);
+        overpay.Content.OfType<TextContentBlock>().Single().Text.ShouldContain("[ADVERTENCIA]");
+
+        // 5) Recurring rule + Archive Luis -> new expense with archived Luis & RESUME auto-paused rule both fail with [ARCHIVED_MEMBER_NOT_ALLOWED]
+        var recCreate = await anaMcp.CallToolAsync("manage_recurring_expenses", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["action"] = "CREATE",
+            ["title"] = "Streaming",
+            ["frequency"] = "MONTHLY",
+            ["interval"] = 1,
+            ["nextRunDate"] = "2027-02-01",
+            ["payers"] = new[] { new { account = anaId.ToString(), amount = 16m } },
+            ["lines"] = new[] { new { description = "Suscripción", amount = 16m, splitMode = "EQUAL", participants = new[] { new { memberId = anaId.ToString() }, new { memberId = luisId.ToString() } } } },
+        });
+        recCreate.IsError.ShouldNotBe(true);
+
+        using var recLedger = await ReadJsonResourceAsync(anaMcp, $"finance://workspaces/{workspaceId}/ledger");
+        var ruleId = recLedger.RootElement.GetProperty("recurringRules")[0].GetProperty("ruleId").GetGuid();
+
+        (await anaMcp.CallToolAsync("upsert_workspace_members", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["operations"] = new[] { new { action = "ARCHIVE", memberId = luisId.ToString(), forceArchive = true } },
+        })).IsError.ShouldNotBe(true);
+
+        // Wait until Finance reflects Luis ARCHIVED & auto-paused rule
+        var ruleAutoPaused = false;
+        for (var i = 0; i < 40; i++)
+        {
+            using var doc = await ReadJsonResourceAsync(anaMcp, $"finance://workspaces/{workspaceId}/summary");
+            if (doc.RootElement.GetProperty("alerts").EnumerateArray()
+                .Any(a => a.GetString()!.Contains("auto-pausada", StringComparison.OrdinalIgnoreCase)))
+            {
+                ruleAutoPaused = true;
+                break;
+            }
+
+            await Task.Delay(150);
+        }
+
+        ruleAutoPaused.ShouldBeTrue();
+
+        var expenseWithArchived = await anaMcp.CallToolAsync("record_expense", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["title"] = "Con archivado",
+            ["payers"] = new[] { new { account = luisId.ToString(), amount = 20m } },
+            ["lines"] = new[] { new { description = "No permitido", amount = 20m, splitMode = "EQUAL" } },
+        });
+        AssertMcpErrorCode(expenseWithArchived, "ARCHIVED_MEMBER_NOT_ALLOWED");
+
+        var resumeWithArchived = await anaMcp.CallToolAsync("manage_recurring_expenses", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["action"] = "RESUME",
+            ["ruleId"] = ruleId.ToString(),
+        });
+        AssertMcpErrorCode(resumeWithArchived, "ARCHIVED_MEMBER_NOT_ALLOWED");
+
+        // Deleting the rule succeeds cleanly
+        var deleteRule = await anaMcp.CallToolAsync("manage_recurring_expenses", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["action"] = "DELETE_RULE",
+            ["ruleId"] = ruleId.ToString(),
+        });
+        deleteRule.IsError.ShouldNotBe(true);
+    }
+
+    private static void AssertMcpErrorCode(CallToolResult result, string expectedCode)
+    {
+        result.IsError.ShouldBe(true);
+        var text = result.Content.OfType<TextContentBlock>().Single().Text;
+        text.ShouldContain($"[{expectedCode}]");
+        text.ShouldContain("Siguiente paso sugerido:");
+    }
+
     private async Task<McpClient> CreateMcpClientAsync(string jwt)
     {
         var httpClient = new HttpClient();
