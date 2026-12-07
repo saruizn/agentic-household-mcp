@@ -1,0 +1,83 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: postgres
+    volumes:
+      - ./init-dbs.sql:/docker-entrypoint-initdb.d/init-dbs.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  core-host:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.host
+      args:
+        PROJECT_PATH: src/Modules/Core/Core.Host/Core.Host.csproj
+        ENTRY_DLL: Core.Host.dll
+    environment:
+      ConnectionStrings__coredb: Host=postgres;Database=coredb;Username=postgres;Password=${POSTGRES_PASSWORD:-postgres}
+      ConnectionStrings__messaging: amqp://guest:guest@rabbitmq:5672
+      Database__AutoMigrate: "true"
+      Messaging__EnableWorkers: "true"
+      Jwt__SigningKey: ${JWT_SIGNING_KEY:-agentic-household-dev-signing-key-change-in-production-32bytes!}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  finance-host:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.host
+      args:
+        PROJECT_PATH: src/Modules/Finance/Finance.Host/Finance.Host.csproj
+        ENTRY_DLL: Finance.Host.dll
+    environment:
+      ConnectionStrings__financedb: Host=postgres;Database=financedb;Username=postgres;Password=${POSTGRES_PASSWORD:-postgres}
+      ConnectionStrings__messaging: amqp://guest:guest@rabbitmq:5672
+      Database__AutoMigrate: "true"
+      Messaging__EnableWorkers: "true"
+      Jwt__SigningKey: ${JWT_SIGNING_KEY:-agentic-household-dev-signing-key-change-in-production-32bytes!}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.host
+      args:
+        PROJECT_PATH: src/Gateway/Gateway.csproj
+        ENTRY_DLL: Gateway.dll
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    environment:
+      Playground__EnableDevTokens: "true"
+      Jwt__SigningKey: ${JWT_SIGNING_KEY:-agentic-household-dev-signing-key-change-in-production-32bytes!}
+      Services__core-host__http__0: http://core-host:8080
+      Services__finance-host__http__0: http://finance-host:8080
+      ReverseProxy__Clusters__core-cluster__Destinations__core-host__Address: http://core-host:8080
+      ReverseProxy__Clusters__finance-cluster__Destinations__finance-host__Address: http://finance-host:8080
+    depends_on:
+      - core-host
+      - finance-host

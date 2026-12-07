@@ -1,0 +1,30 @@
+name: CI — Build, Architecture, Unit, Integration & E2E
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore & Build (TreatWarningsAsErrors)
+        run: dotnet build AgenticHousehold.sln --configuration Release
+
+      - name: Unit & Architecture Tests
+        run: dotnet test AgenticHousehold.sln --configuration Release --no-build --filter "Category=Unit|Category=Architecture"
+
+      - name: Integration Tests (PostgreSQL + RabbitMQ Testcontainers)
+        run: dotnet test AgenticHousehold.sln --configuration Release --no-build --filter "Category=Integration"
+
+      - name: End-to-End MCP Tests
+        run: dotnet test AgenticHousehold.sln --configuration Release --no-build --filter "Category=E2E"

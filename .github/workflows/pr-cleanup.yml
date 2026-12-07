@@ -1,0 +1,17 @@
+name: PR Ephemeral Preview Cleanup
+
+on:
+  pull_request:
+    types: [closed]
+
+jobs:
+  destroy-preview:
+    runs-on: ubuntu-latest
+    if: ${{ vars.PREVIEW_HOST_ENABLED == 'true' }}
+    steps:
+      - name: Tear down ephemeral PR stack
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          echo "Destroying ephemeral preview stack pr-${PR_NUMBER} and pruning volumes"
+          # docker compose -p "pr-${PR_NUMBER}" -f deploy/compose.preview.yml down -v --remove-orphans

@@ -1,0 +1,157 @@
+using System.Diagnostics;
+using System.Text.Json;
+using BuildingBlocks.Application.Abstractions;
+using BuildingBlocks.Contracts;
+using BuildingBlocks.Domain;
+using Microsoft.EntityFrameworkCore;
+
+namespace BuildingBlocks.Infrastructure.Persistence;
+
+public sealed class EfUnitOfWork<TDbContext>(TDbContext dbContext) : IUnitOfWork
+    where TDbContext : ModuleDbContextBase
+{
+    public async Task<TResponse> ExecuteInTransactionAsync<TResponse>(
+        Func<CancellationToken, Task<TResponse>> action,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+
+        if (dbContext.Database.CurrentTransaction is not null)
+        {
+            return await action(cancellationToken);
+        }
+
+        var strategy = dbContext.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+            await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+            try
+            {
+                var response = await action(cancellationToken);
+
+                if (response is IResult result && result.IsFailure)
+                {
+                    await transaction.RollbackAsync(cancellationToken);
+                    dbContext.ChangeTracker.Clear();
+                    return response;
+                }
+
+                await dbContext.SaveChangesAsync(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                return response;
+            }
+            catch
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                dbContext.ChangeTracker.Clear();
+                throw;
+            }
+        });
+    }
+
+    public Task<int> SaveChangesAsync(CancellationToken cancellationToken = default) =>
+        dbContext.SaveChangesAsync(cancellationToken);
+}
+
+public sealed class EfIdempotencyStore<TDbContext>(TDbContext dbContext, IClock clock) : IIdempotencyStore
+    where TDbContext : ModuleDbContextBase
+{
+    public async Task<string?> TryGetResponseJsonAsync(
+        Guid idempotencyKey,
+        string requestName,
+        Guid? workspaceId,
+        CancellationToken cancellationToken = default)
+    {
+        var record = await dbContext.IdempotencyRecords
+            .AsNoTracking()
+            .FirstOrDefaultAsync(
+                x => x.IdempotencyKey == idempotencyKey && x.RequestName == requestName,
+                cancellationToken);
+
+        return record?.ResponseJson;
+    }
+
+    public async Task SaveResponseJsonAsync(
+        Guid idempotencyKey,
+        string requestName,
+        Guid? workspaceId,
+        string responseJson,
+        CancellationToken cancellationToken = default)
+    {
+        var exists = await dbContext.IdempotencyRecords
+            .AsNoTracking()
+            .AnyAsync(
+                x => x.IdempotencyKey == idempotencyKey && x.RequestName == requestName,
+                cancellationToken);
+
+        if (exists)
+        {
+            return;
+        }
+
+        dbContext.IdempotencyRecords.Add(new IdempotencyRecord
+        {
+            Id = Guid.NewGuid(),
+            IdempotencyKey = idempotencyKey,
+            RequestName = requestName,
+            WorkspaceId = workspaceId,
+            ResponseJson = responseJson,
+            CreatedAtUtc = clock.UtcNow,
+        });
+
+        try
+        {
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            // Concurrent request with identical idempotency key already won the unique constraint.
+            dbContext.ChangeTracker.Clear();
+        }
+    }
+}
+
+public sealed class EfOutboxWriter<TDbContext>(TDbContext dbContext) : IOutboxWriter
+    where TDbContext : ModuleDbContextBase
+{
+    private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
+
+    public void Enqueue(IIntegrationEvent integrationEvent)
+    {
+        ArgumentNullException.ThrowIfNull(integrationEvent);
+
+        var eventType = integrationEvent.GetType();
+        var traceParent = integrationEvent.TraceParent ?? Activity.Current?.Id;
+
+        dbContext.OutboxMessages.Add(new OutboxMessage
+        {
+            Id = integrationEvent.EventId,
+            EventType = eventType.Name,
+            RoutingKey = IntegrationEventRouting.ToRoutingKey(eventType.Name),
+            PayloadJson = JsonSerializer.Serialize(integrationEvent, eventType, SerializerOptions),
+            TraceParent = traceParent,
+            OccurredAtUtc = integrationEvent.OccurredAtUtc,
+        });
+    }
+}
+
+public static class IntegrationEventRouting
+{
+    public static string ToRoutingKey<TEvent>()
+        where TEvent : IIntegrationEvent =>
+        ToRoutingKey(typeof(TEvent).Name);
+
+    public static string ToRoutingKey(string eventTypeName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(eventTypeName);
+        const string suffix = "IntegrationEvent";
+        var baseName = eventTypeName.EndsWith(suffix, StringComparison.Ordinal)
+            ? eventTypeName[..^suffix.Length]
+            : eventTypeName;
+
+        return string.Concat(baseName.Select((ch, index) =>
+            index > 0 && char.IsUpper(ch)
+                ? "." + char.ToLowerInvariant(ch)
+                : char.ToLowerInvariant(ch).ToString()));
+    }
+}

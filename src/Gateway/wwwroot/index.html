@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agentic Household MCP — Playground de Validación</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 14px;
+      margin-bottom: 20px;
+    }
+    h1 { margin: 0; font-size: 1.35rem; }
+    .subtitle { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+    .actors { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    button {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 14px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button.primary { background: var(--accent); color: #0f172a; border-color: var(--accent); }
+    button.active { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card h2 { margin: 0; font-size: 1.05rem; color: var(--accent); }
+    label { font-size: 0.85rem; color: var(--muted); display: block; margin-bottom: 4px; }
+    select, input, textarea {
+      width: 100%;
+      background: #0b1220;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.85rem;
+    }
+    textarea { min-height: 150px; resize: vertical; }
+    pre {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      overflow: auto;
+      max-height: 360px;
+      margin: 0;
+      font-size: 0.82rem;
+      white-space: pre-wrap;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 0.75rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Agentic Household MCP — Preview &amp; Playground</h1>
+      <div class="subtitle">Fachada única <code>/mcp</code> (YARP + Core + Finanzas) · Identidad determinista vía JWT Bearer</div>
+    </div>
+    <div class="actors">
+      <span class="badge" id="actorBadge">Sin sesión</span>
+      <button onclick="loginAs('user-ana', 'ana@demo.local', 'Ana')" id="btn-ana">Entrar como Ana</button>
+      <button onclick="loginAs('user-luis', 'luis@demo.local', 'Luis')" id="btn-luis">Entrar como Luis</button>
+      <button onclick="loginAs('user-carlos', 'carlos@demo.local', 'Carlos')" id="btn-carlos">Entrar como Carlos</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <h2>1. Inspector de Resources (Lectura Pasiva)</h2>
+      <div class="row">
+        <button class="primary" onclick="loadMyContext()">Leer core://context/me</button>
+        <button onclick="loadWorkspaceResources()">Leer Workspace + Finanzas</button>
+      </div>
+      <div>
+        <label for="workspaceIdInput">WorkspaceId activo</label>
+        <input id="workspaceIdInput" placeholder="Se rellena automáticamente al leer core://context/me" />
+      </div>
+      <pre id="resourcesOutput">Selecciona un actor arriba y pulsa "Leer core://context/me".</pre>
+    </section>
+
+    <section class="card">
+      <h2>2. Consola de Tools MCP (Escritura Idempotente)</h2>
+      <div class="row">
+        <button onclick="refreshCatalog()">Cargar tools/list</button>
+        <span class="badge" id="toolCountBadge">0 tools</span>
+      </div>
+      <div>
+        <label for="toolSelect">Herramienta MCP</label>
+        <select id="toolSelect" onchange="populateToolTemplate()"></select>
+      </div>
+      <div>
+        <label for="toolArgs">Argumentos JSON (idempotencyKey UUID se autogenera)</label>
+        <textarea id="toolArgs">{}</textarea>
+      </div>
+      <div class="row">
+        <button class="primary" onclick="invokeSelectedTool()">Ejecutar Tool en /mcp</button>
+        <button onclick="newIdempotencyKey()">Nuevo UUID</button>
+      </div>
+      <pre id="toolOutput">Aquí aparecerá el contrato de 3 partes o el error autocorregible [ERROR_CODE].</pre>
+    </section>
+  </div>
+
+  <script>
+    let jwtToken = null;
+    let currentUserId = null;
+    let mcpSessionId = null;
+    let rpcSeq = 1;
+
+    async function loginAs(userId, email, displayName) {
+      const resp = await fetch('/dev/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId, email, displayName })
+      });
+      const data = await resp.json();
+      jwtToken = data.accessToken;
+      currentUserId = data.userId;
+      mcpSessionId = null;
+      document.getElementById('actorBadge').textContent = `JWT: ${displayName} (${userId})`;
+      document.querySelectorAll('.actors button').forEach(b => b.classList.remove('active'));
+      const btnId = userId === 'user-ana' ? 'btn-ana' : userId === 'user-luis' ? 'btn-luis' : 'btn-carlos';
+      document.getElementById(btnId)?.classList.add('active');
+      await initMcpSession();
+      await refreshCatalog();
+      await loadMyContext();
+    }
+
+    async function mcpCall(method, params = {}) {
+      if (!jwtToken) throw new Error('Selecciona primero un actor.');
+      const headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json, text/event-stream',
+        'Authorization': `Bearer ${jwtToken}`
+      };
+      if (mcpSessionId) headers['Mcp-Session-Id'] = mcpSessionId;
+
+      const resp = await fetch('/mcp', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: rpcSeq++, method, params })
+      });
+
+      const sessionHeader = resp.headers.get('Mcp-Session-Id');
+      if (sessionHeader) mcpSessionId = sessionHeader;
+
+      const contentType = resp.headers.get('Content-Type') || '';
+      const raw = await resp.text();
+      if (contentType.includes('text/event-stream')) {
+        const dataLine = raw.split('\n').find(l => l.startsWith('data:'));
+        return dataLine ? JSON.parse(dataLine.slice(5).trim()) : { raw };
+      }
+      return JSON.parse(raw);
+    }
+
+    async function initMcpSession() {
+      await mcpCall('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'household-playground', version: '1.0.0' }
+      });
+    }
+
+    async function refreshCatalog() {
+      const res = await mcpCall('tools/list');
+      const tools = res.result?.tools || [];
+      document.getElementById('toolCountBadge').textContent = `${tools.length} tools (< 15)`;
+      const select = document.getElementById('toolSelect');
+      select.innerHTML = '';
+      tools.forEach(t => {
+        const opt = document.createElement('option');
+        opt.value = t.name;
+        opt.textContent = `${t.name} — ${(t.description || '').slice(0, 65)}`;
+        select.appendChild(opt);
+      });
+      populateToolTemplate();
+    }
+
+    function populateToolTemplate() {
+      const tool = document.getElementById('toolSelect').value;
+      const wsId = document.getElementById('workspaceIdInput').value || '00000000-0000-0000-0000-000000000000';
+      const templates = {
+        create_workspace: {
+          idempotencyKey: crypto.randomUUID(),
+          name: 'Piso Demo',
+          timeZone: 'Europe/Madrid',
+          creatorAlias: 'Ana',
+          initialModules: ['CORE', 'FINANCE'],
+          initialMemberAliases: ['Luis']
+        },
+        record_expense: {
+          idempotencyKey: crypto.randomUUID(),
+          workspaceId: wsId,
+          title: 'Compra súper común',
+          payers: [{ account: 'SHARED_POOL', amount: 85.00 }],
+          lines: [{ description: 'Alimentación semanal', amount: 85.00, splitMode: 'DEFAULT' }]
+        },
+        record_settlement: {
+          idempotencyKey: crypto.randomUUID(),
+          workspaceId: wsId,
+          settlements: [{ fromAccount: 'MEMBER_ID_AQUI', toAccount: 'SHARED_POOL', amount: 1000.00, note: 'Aporte 50% nómina' }]
+        }
+      };
+      const payload = templates[tool] || { idempotencyKey: crypto.randomUUID(), workspaceId: wsId };
+      document.getElementById('toolArgs').value = JSON.stringify(payload, null, 2);
+    }
+
+    function newIdempotencyKey() {
+      try {
+        const obj = JSON.parse(document.getElementById('toolArgs').value);
+        obj.idempotencyKey = crypto.randomUUID();
+        document.getElementById('toolArgs').value = JSON.stringify(obj, null, 2);
+      } catch {}
+    }
+
+    async function invokeSelectedTool() {
+      const name = document.getElementById('toolSelect').value;
+      const args = JSON.parse(document.getElementById('toolArgs').value);
+      const res = await mcpCall('tools/call', { name, arguments: args });
+      const text = res.result?.content?.[0]?.text || JSON.stringify(res, null, 2);
+      document.getElementById('toolOutput').textContent = text;
+      await loadMyContext();
+    }
+
+    async function loadMyContext() {
+      const res = await mcpCall('resources/read', { uri: 'core://context/me' });
+      const text = res.result?.contents?.[0]?.text || JSON.stringify(res, null, 2);
+      document.getElementById('resourcesOutput').textContent = text;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed.workspaces?.length > 0 && !document.getElementById('workspaceIdInput').value) {
+          document.getElementById('workspaceIdInput').value = parsed.workspaces[0].workspaceId;
+        }
+      } catch {}
+    }
+
+    async function loadWorkspaceResources() {
+      const wsId = document.getElementById('workspaceIdInput').value.trim();
+      if (!wsId) return;
+      const [coreWs, finSummary, finLedger] = await Promise.all([
+        mcpCall('resources/read', { uri: `core://workspaces/${wsId}` }),
+        mcpCall('resources/read', { uri: `finance://workspaces/${wsId}/summary` }),
+        mcpCall('resources/read', { uri: `finance://workspaces/${wsId}/ledger` })
+      ]);
+      const combined = {
+        coreWorkspace: JSON.parse(coreWs.result?.contents?.[0]?.text || '{}'),
+        financeSummary: JSON.parse(finSummary.result?.contents?.[0]?.text || '{}'),
+        financeLedger: JSON.parse(finLedger.result?.contents?.[0]?.text || '{}')
+      };
+      document.getElementById('resourcesOutput').textContent = JSON.stringify(combined, null, 2);
+    }
+  </script>
+</body>
+</html>

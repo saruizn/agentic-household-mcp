@@ -1,0 +1,51 @@
+name: PR Ephemeral Preview Environment
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  deploy-preview:
+    runs-on: ubuntu-latest
+    if: ${{ vars.PREVIEW_HOST_ENABLED == 'true' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy ephemeral stack to preview host (Oracle Cloud / Coolify / Traefik)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PREVIEW_DOMAIN: ${{ vars.PREVIEW_BASE_DOMAIN }}
+          PREVIEW_SSH_HOST: ${{ secrets.PREVIEW_SSH_HOST }}
+          PREVIEW_SSH_USER: ${{ secrets.PREVIEW_SSH_USER }}
+        run: |
+          echo "Deploying isolated preview stack pr-${PR_NUMBER} using deploy/compose.preview.yml"
+          # When PREVIEW_SSH_HOST and PREVIEW_SSH_KEY are configured, sync and run:
+          # docker compose -p "pr-${PR_NUMBER}" -f deploy/compose.preview.yml up -d --build
+
+      - name: Comment Preview Playground URL on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request.number;
+            const domain = process.env.PREVIEW_BASE_DOMAIN || 'preview.example.dev';
+            const url = `https://pr-${pr}.${domain}`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr,
+              body: [
+                `### Entorno Efímero de Validación (PR #${pr})`,
+                `- **Playground Web / Preview:** ${url}`,
+                `- **Endpoint MCP:** \`${url}/mcp\``,
+                `- **Actores de demo (JWT 1-clic):** Ana (\`user-ana\`), Luis (\`user-luis\`), Carlos (\`user-carlos\`)`,
+                ``,
+                `_Migraciones EF Core Code-First aplicadas automáticamente en PostgreSQL aislado._`
+              ].join('\n')
+            });
+        env:
+          PREVIEW_BASE_DOMAIN: ${{ vars.PREVIEW_BASE_DOMAIN }}

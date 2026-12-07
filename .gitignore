@@ -1,0 +1,41 @@
+# Build artifacts & dependencies
+bin/
+obj/
+artifacts/
+out/
+publish/
+*.nupkg
+*.snupkg
+
+# User & IDE files
+.vs/
+.vscode/
+!.vscode/extensions.json
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.swp
+*~
+.DS_Store
+
+# Test & coverage outputs
+TestResults/
+coverage/
+*.coverage
+*.coveragexml
+*.trx
+
+# Aspire / Local secrets / Environment
+.aspire/
+.env
+.env.*
+!.env.example
+appsettings.*.local.json
+secrets.json
+
+# Logs & temporary files
+*.log
+logs/
+tmp/

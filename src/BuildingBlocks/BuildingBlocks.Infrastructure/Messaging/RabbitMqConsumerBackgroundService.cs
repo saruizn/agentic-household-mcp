@@ -1,0 +1,250 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using BuildingBlocks.Application.Abstractions;
+using BuildingBlocks.Contracts;
+using BuildingBlocks.Domain;
+using BuildingBlocks.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
+
+namespace BuildingBlocks.Infrastructure.Messaging;
+
+public sealed record IntegrationEventSubscription(string RoutingKey, Type EventType);
+
+public sealed class RabbitMqConsumerBackgroundService<TDbContext>(
+    string queueName,
+    string consumerName,
+    IReadOnlyCollection<IntegrationEventSubscription> subscriptions,
+    IServiceScopeFactory scopeFactory,
+    RabbitMqConnectionProvider connectionProvider,
+    IClock clock,
+    ILogger<RabbitMqConsumerBackgroundService<TDbContext>> logger) : BackgroundService
+    where TDbContext : ModuleDbContextBase
+{
+    private static readonly ActivitySource ActivitySource = new("AgenticHousehold");
+    private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
+
+    private readonly Dictionary<string, Type> _eventTypeMap = subscriptions
+        .ToDictionary(s => s.EventType.Name, s => s.EventType, StringComparer.Ordinal);
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        if (string.IsNullOrWhiteSpace(connectionProvider.ResolveConnectionString()))
+        {
+            LogConsumerDisabled(logger, consumerName, null);
+            return;
+        }
+
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                var connection = await connectionProvider.GetConnectionAsync(stoppingToken);
+                await using var channel = await connection.CreateChannelAsync(cancellationToken: stoppingToken);
+
+                await channel.ExchangeDeclareAsync(
+                    exchange: connectionProvider.ExchangeName,
+                    type: ExchangeType.Topic,
+                    durable: true,
+                    autoDelete: false,
+                    arguments: null,
+                    cancellationToken: stoppingToken);
+
+                await channel.QueueDeclareAsync(
+                    queue: queueName,
+                    durable: true,
+                    exclusive: false,
+                    autoDelete: false,
+                    arguments: null,
+                    cancellationToken: stoppingToken);
+
+                foreach (var subscription in subscriptions)
+                {
+                    await channel.QueueBindAsync(
+                        queue: queueName,
+                        exchange: connectionProvider.ExchangeName,
+                        routingKey: subscription.RoutingKey,
+                        arguments: null,
+                        cancellationToken: stoppingToken);
+                }
+
+                await channel.BasicQosAsync(0, 10, false, stoppingToken);
+
+                var consumer = new AsyncEventingBasicConsumer(channel);
+                consumer.ReceivedAsync += async (_, args) =>
+                {
+                    try
+                    {
+                        await HandleMessageAsync(args, stoppingToken);
+                        await channel.BasicAckAsync(args.DeliveryTag, multiple: false, stoppingToken);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogMessageProcessingError(logger, consumerName, args.BasicProperties.MessageId ?? "unknown", ex);
+                        await channel.BasicNackAsync(args.DeliveryTag, multiple: false, requeue: true, stoppingToken);
+                    }
+                };
+
+                await channel.BasicConsumeAsync(
+                    queue: queueName,
+                    autoAck: false,
+                    consumer: consumer,
+                    cancellationToken: stoppingToken);
+
+                LogConsumerStarted(logger, consumerName, queueName, null);
+
+                await Task.Delay(Timeout.Infinite, stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                LogConsumerReconnect(logger, consumerName, ex);
+                await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+            }
+        }
+    }
+
+    private async Task HandleMessageAsync(BasicDeliverEventArgs args, CancellationToken cancellationToken)
+    {
+        var eventTypeName = args.BasicProperties.Type ?? string.Empty;
+        if (!_eventTypeMap.TryGetValue(eventTypeName, out var eventType))
+        {
+            LogUnknownEventType(logger, consumerName, eventTypeName, null);
+            return;
+        }
+
+        ActivityContext parentContext = default;
+        if (args.BasicProperties.Headers is not null &&
+            args.BasicProperties.Headers.TryGetValue("traceparent", out var traceHeaderObj))
+        {
+            var traceParent = traceHeaderObj switch
+            {
+                byte[] bytes => Encoding.UTF8.GetString(bytes),
+                string str => str,
+                _ => null,
+            };
+
+            if (!string.IsNullOrWhiteSpace(traceParent))
+            {
+                ActivityContext.TryParse(traceParent, null, out parentContext);
+            }
+        }
+
+        using var activity = ActivitySource.StartActivity(
+            $"RabbitMQ Consume {eventTypeName}",
+            ActivityKind.Consumer,
+            parentContext);
+
+        activity?.SetTag("messaging.system", "rabbitmq");
+        activity?.SetTag("messaging.destination.name", queueName);
+        activity?.SetTag("messaging.consumer.name", consumerName);
+
+        var payloadJson = Encoding.UTF8.GetString(args.Body.Span);
+        var integrationEvent = (IIntegrationEvent?)JsonSerializer.Deserialize(payloadJson, eventType, SerializerOptions);
+        if (integrationEvent is null)
+        {
+            return;
+        }
+
+        activity?.SetTag("messaging.message.id", integrationEvent.EventId.ToString());
+        activity?.SetTag("workspace.id", integrationEvent.WorkspaceId.ToString());
+
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<TDbContext>();
+
+        var alreadyProcessed = await dbContext.InboxMessages
+            .AsNoTracking()
+            .AnyAsync(
+                x => x.EventId == integrationEvent.EventId && x.ConsumerName == consumerName,
+                cancellationToken);
+
+        if (alreadyProcessed)
+        {
+            LogInboxDuplicate(logger, consumerName, integrationEvent.EventId, null);
+            return;
+        }
+
+        var handlerInterface = typeof(IIntegrationEventConsumer<>).MakeGenericType(eventType);
+        var handlers = scope.ServiceProvider.GetServices(handlerInterface).ToList();
+
+        var strategy = dbContext.Database.CreateExecutionStrategy();
+        await strategy.ExecuteAsync(async () =>
+        {
+            await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+
+            var duplicateInsideTx = await dbContext.InboxMessages
+                .AsNoTracking()
+                .AnyAsync(
+                    x => x.EventId == integrationEvent.EventId && x.ConsumerName == consumerName,
+                    cancellationToken);
+
+            if (duplicateInsideTx)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return;
+            }
+
+            var handleMethod = handlerInterface.GetMethod(nameof(IIntegrationEventConsumer<IIntegrationEvent>.HandleAsync))!;
+            foreach (var handler in handlers)
+            {
+                var task = (Task)handleMethod.Invoke(handler, [integrationEvent, cancellationToken])!;
+                await task;
+            }
+
+            dbContext.InboxMessages.Add(new InboxMessage
+            {
+                EventId = integrationEvent.EventId,
+                EventType = eventTypeName,
+                ConsumerName = consumerName,
+                ProcessedAtUtc = clock.UtcNow,
+            });
+
+            await dbContext.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+        });
+    }
+
+    private static readonly Action<ILogger, string, Exception?> LogConsumerDisabled =
+        LoggerMessage.Define<string>(
+            LogLevel.Warning,
+            new EventId(2201, nameof(RabbitMqConsumerBackgroundService<>)),
+            "RabbitMQ consumer {ConsumerName} disabled: no RabbitMQ connection string configured.");
+
+    private static readonly Action<ILogger, string, string, Exception?> LogConsumerStarted =
+        LoggerMessage.Define<string, string>(
+            LogLevel.Information,
+            new EventId(2202, nameof(RabbitMqConsumerBackgroundService<>)),
+            "RabbitMQ consumer {ConsumerName} listening on queue {QueueName}");
+
+    private static readonly Action<ILogger, string, Exception?> LogConsumerReconnect =
+        LoggerMessage.Define<string>(
+            LogLevel.Warning,
+            new EventId(2203, nameof(RabbitMqConsumerBackgroundService<>)),
+            "RabbitMQ consumer {ConsumerName} connection interrupted; retrying...");
+
+    private static readonly Action<ILogger, string, string, Exception?> LogUnknownEventType =
+        LoggerMessage.Define<string, string>(
+            LogLevel.Debug,
+            new EventId(2204, nameof(RabbitMqConsumerBackgroundService<>)),
+            "Consumer {ConsumerName} ignored unmapped event type {EventType}");
+
+    private static readonly Action<ILogger, string, Guid, Exception?> LogInboxDuplicate =
+        LoggerMessage.Define<string, Guid>(
+            LogLevel.Information,
+            new EventId(2205, nameof(RabbitMqConsumerBackgroundService<>)),
+            "Inbox duplicate skipped by {ConsumerName} for event {EventId}");
+
+    private static readonly Action<ILogger, string, string, Exception?> LogMessageProcessingError =
+        LoggerMessage.Define<string, string>(
+            LogLevel.Error,
+            new EventId(2206, nameof(RabbitMqConsumerBackgroundService<>)),
+            "Consumer {ConsumerName} failed processing message {MessageId}");
+}
