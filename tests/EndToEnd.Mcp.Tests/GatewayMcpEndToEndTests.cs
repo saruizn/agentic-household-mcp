@@ -95,8 +95,8 @@ public sealed class FullStackMcpFixture : IAsyncLifetime
                 ["Playground__EnableDevTokens"] = "true",
                 ["Services__core-host__http__0"] = coreUrl,
                 ["Services__finance-host__http__0"] = financeUrl,
-                ["ReverseProxy__Clusters__core-cluster__Destinations__core-host__Address"] = coreUrl,
-                ["ReverseProxy__Clusters__finance-cluster__Destinations__finance-host__Address"] = financeUrl,
+                ["ReverseProxy__Clusters__coreCluster__Destinations__coreHost__Address"] = coreUrl,
+                ["ReverseProxy__Clusters__financeCluster__Destinations__financeHost__Address"] = financeUrl,
             });
 
         await Task.WhenAll(

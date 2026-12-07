@@ -74,10 +74,16 @@ services:
     environment:
       Playground__EnableDevTokens: "true"
       Jwt__SigningKey: ${JWT_SIGNING_KEY:-agentic-household-dev-signing-key-change-in-production-32bytes!}
-      Services__core-host__http__0: http://core-host:8080
-      Services__finance-host__http__0: http://finance-host:8080
-      ReverseProxy__Clusters__core-cluster__Destinations__core-host__Address: http://core-host:8080
-      ReverseProxy__Clusters__finance-cluster__Destinations__finance-host__Address: http://finance-host:8080
+      McpFederation__Backends__0__Name: core
+      McpFederation__Backends__0__BaseAddress: http://core-host:8080
+      McpFederation__Backends__0__UriScheme: core
+      McpFederation__Backends__0__McpPath: /mcp
+      McpFederation__Backends__1__Name: finance
+      McpFederation__Backends__1__BaseAddress: http://finance-host:8080
+      McpFederation__Backends__1__UriScheme: finance
+      McpFederation__Backends__1__McpPath: /mcp
+      ReverseProxy__Clusters__coreCluster__Destinations__coreHost__Address: http://core-host:8080
+      ReverseProxy__Clusters__financeCluster__Destinations__financeHost__Address: http://finance-host:8080
     depends_on:
       - core-host
       - finance-host

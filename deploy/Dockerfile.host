@@ -6,9 +6,9 @@ RUN dotnet publish "$PROJECT_PATH" -c Release -o /app/publish /p:UseAppHost=fals
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 ARG ENTRY_DLL
-ENV ENTRY_DLL=$ENTRY_DLL
 WORKDIR /app
 COPY --from=build /app/publish .
+RUN printf '#!/bin/sh\nexec dotnet /app/%s "$@"\n' "$ENTRY_DLL" > /app/start.sh && chmod +x /app/start.sh
 EXPOSE 8080
 ENV ASPNETCORE_URLS=http://+:8080
-ENTRYPOINT ["sh", "-c", "exec dotnet $ENTRY_DLL"]
+ENTRYPOINT ["/app/start.sh"]
