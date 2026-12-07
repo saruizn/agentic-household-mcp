@@ -1,0 +1,7 @@
+# Proteger ficheros de guardrails, compilación, arquitectura y CI/CD frente a cambios no revisados por el propietario humano.
+/AGENTS.md @saruizn
+/Directory.Build.props @saruizn
+/Directory.Packages.props @saruizn
+/.github/ @saruizn
+/tests/Architecture.Tests/ @saruizn
+/deploy/ @saruizn

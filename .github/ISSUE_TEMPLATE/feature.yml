@@ -1,0 +1,51 @@
+name: Feature / Caso de Uso Conversacional (AI-Ready)
+description: Define una nueva funcionalidad orientada a intención conversacional para implementación humana o por agente.
+title: "[FEAT] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: module
+    attributes:
+      label: Módulo afectado
+      options:
+        - Core
+        - Finance
+        - Pantry (Fase 2)
+        - Gateway / MCP
+        - Infraestructura / CI-CD
+    validations:
+      required: true
+
+  - type: textarea
+    id: prompt
+    attributes:
+      label: Intención conversacional (qué le pide el humano a su agente)
+      description: Ejemplo real de petición en lenguaje natural.
+      placeholder: '"Apunta que hemos pagado 85€ en el súper con la cuenta común."'
+    validations:
+      required: true
+
+  - type: textarea
+    id: rules
+    attributes:
+      label: Reglas deterministas, invariantes y códigos [ERROR_CODE]
+      description: Validaciones, aritmética, eventos de integración (Outbox/Inbox) y errores esperados.
+    validations:
+      required: true
+
+  - type: textarea
+    id: mcp-impact
+    attributes:
+      label: Impacto en primitivas MCP (presupuesto total < 15 tools)
+      description: Indica si reutiliza una Tool/Resource existente o propone añadir/modificar alguna.
+      placeholder: "Reutiliza record_expense (sin añadir nuevas tools)."
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Criterios de aceptación (Happy Path + Caminos Negativos)
+      description: Lista verificable para Unit, Integration (Testcontainers) y E2E MCP.
+    validations:
+      required: true
