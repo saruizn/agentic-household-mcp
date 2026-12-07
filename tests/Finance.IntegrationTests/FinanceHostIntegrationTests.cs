@@ -7,6 +7,7 @@ using BuildingBlocks.Contracts;
 using BuildingBlocks.Infrastructure.Auth;
 using BuildingBlocks.Infrastructure.Messaging;
 using BuildingBlocks.Infrastructure.Persistence;
+using Finance.Application.Features.ConfigureWorkspace;
 using Finance.Application.Features.ManageRecurringExpenses;
 using Finance.Application.Features.ReadFinance;
 using Finance.Application.Features.RecordExpense;
@@ -86,7 +87,6 @@ public sealed class FinanceHostIntegrationTests(FinanceHostFixture fixture) : IC
         var anaId = Guid.NewGuid();
         var luisId = Guid.NewGuid();
 
-        // Publish real WorkspaceCreatedIntegrationEvent twice (duplicate EventId) to real RabbitMQ -> test Inbox idempotency
         var createdEvent = new WorkspaceCreatedIntegrationEvent(
             Guid.NewGuid(),
             DateTimeOffset.UtcNow,
@@ -100,32 +100,14 @@ public sealed class FinanceHostIntegrationTests(FinanceHostFixture fixture) : IC
             ]);
 
         await PublishToRabbitMqAsync(createdEvent);
-        await PublishToRabbitMqAsync(createdEvent); // duplicate delivery must be skipped by Inbox
+        await PublishToRabbitMqAsync(createdEvent);
 
-        // Wait until Finance consumes event and materializes local projection
-        using var anaClient = fixture.Factory.CreateClient();
-        anaClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
-            "Bearer",
-            DevJwtTokenGenerator.GenerateToken("user-ana", "ana@example.com", "Ana"));
-
-        FinanceSummaryResponse? summary = null;
-        for (var i = 0; i < 40; i++)
-        {
-            var resp = await anaClient.GetAsync(new Uri($"/api/finance/workspaces/{workspaceId}/summary", UriKind.Relative));
-            if (resp.StatusCode == HttpStatusCode.OK)
-            {
-                summary = await resp.Content.ReadFromJsonAsync<FinanceSummaryResponse>();
-                break;
-            }
-
-            await Task.Delay(150);
-        }
-
-        summary.ShouldNotBeNull();
+        using var anaClient = CreateAuthenticatedClient("user-ana", "ana@example.com", "Ana");
+        var summary = await WaitForFinanceSummaryAsync(anaClient, workspaceId);
         summary.Currency.ShouldBe("EUR");
         summary.MemberBalances.Count.ShouldBe(2);
 
-        // 1) Contribute to SHARED_POOL (Ana 1000 EUR, Luis 1250 EUR)
+        // 1) Contribute to SHARED_POOL
         var contribResponse = await anaClient.PostAsJsonAsync(
             $"/api/finance/workspaces/{workspaceId}/settlements",
             new RecordSettlementCommand(
@@ -137,12 +119,11 @@ public sealed class FinanceHostIntegrationTests(FinanceHostFixture fixture) : IC
                 ]));
 
         contribResponse.StatusCode.ShouldBe(HttpStatusCode.Created);
-        var contrib = await contribResponse.Content.ReadFromJsonAsync<RecordSettlementResponse>();
-        contrib.ShouldNotBeNull();
+        var contrib = (await contribResponse.Content.ReadFromJsonAsync<RecordSettlementResponse>())!;
         contrib.SharedPoolBalance.ShouldBe(2250m);
         contrib.UpdatedPaymentPlan.ShouldBeEmpty();
 
-        // 2) Record expense paid from SHARED_POOL (85 EUR) -> reduces pool without creating debt
+        // 2) Record expense paid from SHARED_POOL
         var poolExpenseResp = await anaClient.PostAsJsonAsync(
             $"/api/finance/workspaces/{workspaceId}/expenses",
             new RecordExpenseCommand(
@@ -153,12 +134,11 @@ public sealed class FinanceHostIntegrationTests(FinanceHostFixture fixture) : IC
                 [new ExpenseLineInput("Compra común", 85m, "DEFAULT")]));
 
         poolExpenseResp.StatusCode.ShouldBe(HttpStatusCode.Created);
-        var poolExpense = await poolExpenseResp.Content.ReadFromJsonAsync<RecordExpenseResponse>();
-        poolExpense.ShouldNotBeNull();
+        var poolExpense = (await poolExpenseResp.Content.ReadFromJsonAsync<RecordExpenseResponse>())!;
         poolExpense.SharedPoolBalance.ShouldBe(2165m);
         poolExpense.UpdatedBalances.All(b => b.NetBalance == 0m).ShouldBeTrue();
 
-        // 3) Record personal-pocket expense (65 EUR) and atomically void+replace with 56 EUR
+        // 3) Personal-pocket expense + atomic void & replace
         var lightResp = await anaClient.PostAsJsonAsync(
             $"/api/finance/workspaces/{workspaceId}/expenses",
             new RecordExpenseCommand(
@@ -169,8 +149,7 @@ public sealed class FinanceHostIntegrationTests(FinanceHostFixture fixture) : IC
                 [new ExpenseLineInput("Luz mes", 65m, "EQUAL")]));
 
         lightResp.StatusCode.ShouldBe(HttpStatusCode.Created);
-        var lightExpense = await lightResp.Content.ReadFromJsonAsync<RecordExpenseResponse>();
-        lightExpense.ShouldNotBeNull();
+        var lightExpense = (await lightResp.Content.ReadFromJsonAsync<RecordExpenseResponse>())!;
 
         var correctResp = await anaClient.PostAsJsonAsync(
             $"/api/finance/workspaces/{workspaceId}/entries/{lightExpense.ExpenseId}/void",
@@ -185,13 +164,12 @@ public sealed class FinanceHostIntegrationTests(FinanceHostFixture fixture) : IC
                     [new ExpenseLineInput("Luz mes", 56m, "EQUAL")])));
 
         correctResp.StatusCode.ShouldBe(HttpStatusCode.OK);
-        var corrected = await correctResp.Content.ReadFromJsonAsync<VoidOrCorrectEntryResponse>();
-        corrected.ShouldNotBeNull();
+        var corrected = (await correctResp.Content.ReadFromJsonAsync<VoidOrCorrectEntryResponse>())!;
         corrected.ReplacementEntryId.ShouldNotBeNull();
         corrected.UpdatedBalances.Single(b => b.MemberId == anaId).NetBalance.ShouldBe(28m);
         corrected.UpdatedBalances.Single(b => b.MemberId == luisId).NetBalance.ShouldBe(-28m);
 
-        // 4) Create recurring rule and then publish MemberArchivedIntegrationEvent -> rule must auto-pause!
+        // 4) Recurring rule + MemberArchived auto-pause
         var recurringResp = await anaClient.PostAsJsonAsync(
             $"/api/finance/workspaces/{workspaceId}/recurring",
             new ManageRecurringExpensesCommand(
@@ -215,7 +193,6 @@ public sealed class FinanceHostIntegrationTests(FinanceHostFixture fixture) : IC
             "Luis",
             HardDeleted: false));
 
-        // Poll summary until auto-pause alert and archived-balance alert appear
         FinanceSummaryResponse? afterArchive = null;
         for (var i = 0; i < 40; i++)
         {
@@ -232,7 +209,7 @@ public sealed class FinanceHostIntegrationTests(FinanceHostFixture fixture) : IC
         afterArchive.ShouldNotBeNull();
         afterArchive.Alerts.ShouldContain(a => a.Contains("Luis", StringComparison.OrdinalIgnoreCase));
 
-        // 5) Archived member Luis CAN still settle pending 28 EUR balance!
+        // 5) Archived member settles remaining balance
         var archivedSettle = await anaClient.PostAsJsonAsync(
             $"/api/finance/workspaces/{workspaceId}/settlements",
             new RecordSettlementCommand(
@@ -241,15 +218,243 @@ public sealed class FinanceHostIntegrationTests(FinanceHostFixture fixture) : IC
                 [new SettlementItemInput(FinanceAccounts.ForMember(luisId), FinanceAccounts.ForMember(anaId), 28m, "Liquidación final")]));
 
         archivedSettle.StatusCode.ShouldBe(HttpStatusCode.Created);
-        var settled = await archivedSettle.Content.ReadFromJsonAsync<RecordSettlementResponse>();
-        settled.ShouldNotBeNull();
+        var settled = (await archivedSettle.Content.ReadFromJsonAsync<RecordSettlementResponse>())!;
         settled.UpdatedPaymentPlan.ShouldBeEmpty();
 
-        // Verify Inbox recorded the WorkspaceCreated event exactly once
         await using var scope = fixture.Factory.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<FinanceDbContext>();
         var inboxCount = await db.InboxMessages.CountAsync(x => x.EventId == createdEvent.EventId);
         inboxCount.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task ConfigureWeightsMultipayerMixedTicketIdempotencyCurrencyLockAndOverpaymentWarningShouldWorkEndToEnd()
+    {
+        var workspaceId = Guid.NewGuid();
+        var anaId = Guid.NewGuid();
+        var luisId = Guid.NewGuid();
+        var carlosId = Guid.NewGuid();
+
+        await PublishToRabbitMqAsync(new WorkspaceCreatedIntegrationEvent(
+            Guid.NewGuid(),
+            DateTimeOffset.UtcNow,
+            workspaceId,
+            "Piso Pesos",
+            "Europe/Madrid",
+            [ModuleNames.Core, ModuleNames.Finance],
+            [
+                new InitialMemberSnapshot(anaId, "Ana", "ADMIN", "LINKED", "user-ana-w"),
+                new InitialMemberSnapshot(luisId, "Luis", "MEMBER", "MANAGED", null),
+                new InitialMemberSnapshot(carlosId, "Carlos", "MEMBER", "MANAGED", null),
+            ]));
+
+        using var anaClient = CreateAuthenticatedClient("user-ana-w", "ana-w@example.com", "Ana");
+        await WaitForFinanceSummaryAsync(anaClient, workspaceId);
+
+        // Configure 60/40 weights between Ana and Luis (Carlos gets warning for weight 0)
+        var cfgResp = await anaClient.PutAsJsonAsync(
+            $"/api/finance/workspaces/{workspaceId}/config",
+            new ConfigureFinanceWorkspaceCommand(
+                Guid.NewGuid(),
+                workspaceId,
+                "EUR",
+                "WEIGHTS",
+                [new MemberWeightItem(anaId, 60m), new MemberWeightItem(luisId, 40m)]));
+
+        cfgResp.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var cfg = (await cfgResp.Content.ReadFromJsonAsync<ConfigureFinanceWorkspaceResponse>())!;
+        cfg.DefaultSplitRule.ShouldBe("WEIGHTS");
+        cfg.Warnings.ShouldContain(w => w.Contains("Carlos", StringComparison.Ordinal));
+        cfg.Sample100Breakdown.Single(x => x.MemberId == anaId).AmountFor100.ShouldBe(60m);
+        cfg.Sample100Breakdown.Single(x => x.MemberId == luisId).AmountFor100.ShouldBe(40m);
+
+        // Multipayer mixed ticket with idempotencyKey replay
+        var idemKey = Guid.NewGuid();
+        var expenseCmd = new RecordExpenseCommand(
+            idemKey,
+            workspaceId,
+            "Cena y compra mixta",
+            [
+                new ExpensePayerInput(FinanceAccounts.ForMember(anaId), 70m),
+                new ExpensePayerInput(FinanceAccounts.ForMember(luisId), 30m),
+            ],
+            [
+                new ExpenseLineInput("Común por pesos (60/40)", 50m, "DEFAULT"),
+                new ExpenseLineInput("Solo Carlos", 20m, "EXACT", [new(carlosId, 20m)]),
+                new ExpenseLineInput("Equitativo 3", 30m, "EQUAL"),
+            ]);
+
+        var exp1 = await anaClient.PostAsJsonAsync($"/api/finance/workspaces/{workspaceId}/expenses", expenseCmd);
+        exp1.StatusCode.ShouldBe(HttpStatusCode.Created);
+        var exp1Data = (await exp1.Content.ReadFromJsonAsync<RecordExpenseResponse>())!;
+
+        var exp2 = await anaClient.PostAsJsonAsync($"/api/finance/workspaces/{workspaceId}/expenses", expenseCmd);
+        exp2.StatusCode.ShouldBe(HttpStatusCode.Created);
+        var exp2Data = (await exp2.Content.ReadFromJsonAsync<RecordExpenseResponse>())!;
+        exp2Data.ExpenseId.ShouldBe(exp1Data.ExpenseId);
+
+        // Changing currency after ledger entries exist -> 409 CURRENCY_CHANGE_FORBIDDEN
+        var currencyChange = await anaClient.PutAsJsonAsync(
+            $"/api/finance/workspaces/{workspaceId}/config",
+            new ConfigureFinanceWorkspaceCommand(Guid.NewGuid(), workspaceId, "USD", "EQUAL"));
+        currencyChange.StatusCode.ShouldBe(HttpStatusCode.Conflict);
+        (await currencyChange.Content.ReadAsStringAsync()).ShouldContain("CURRENCY_CHANGE_FORBIDDEN");
+
+        // Overpayment settlement by Carlos (owes 30, pays 50) -> succeeds with non-blocking warning
+        var overpayResp = await anaClient.PostAsJsonAsync(
+            $"/api/finance/workspaces/{workspaceId}/settlements",
+            new RecordSettlementCommand(
+                Guid.NewGuid(),
+                workspaceId,
+                [new SettlementItemInput(FinanceAccounts.ForMember(carlosId), FinanceAccounts.ForMember(anaId), 50m, "Adelanto")]));
+
+        overpayResp.StatusCode.ShouldBe(HttpStatusCode.Created);
+        var overpay = (await overpayResp.Content.ReadFromJsonAsync<RecordSettlementResponse>())!;
+        overpay.Warnings.ShouldNotBeEmpty();
+        overpay.UpdatedBalances.Single(b => b.MemberId == carlosId).NetBalance.ShouldBe(20m);
+    }
+
+    [Fact]
+    public async Task RecurringRunDueModuleToggleAndShoppingTripCompletedEventShouldWorkIdempotently()
+    {
+        var workspaceId = Guid.NewGuid();
+        var anaId = Guid.NewGuid();
+        var luisId = Guid.NewGuid();
+
+        await PublishToRabbitMqAsync(new WorkspaceCreatedIntegrationEvent(
+            Guid.NewGuid(),
+            DateTimeOffset.UtcNow,
+            workspaceId,
+            "Piso Eventos",
+            "Europe/Madrid",
+            [ModuleNames.Core, ModuleNames.Finance],
+            [
+                new InitialMemberSnapshot(anaId, "Ana", "ADMIN", "LINKED", "user-ana-r"),
+                new InitialMemberSnapshot(luisId, "Luis", "MEMBER", "MANAGED", null),
+            ]));
+
+        using var anaClient = CreateAuthenticatedClient("user-ana-r", "ana-r@example.com", "Ana");
+        await WaitForFinanceSummaryAsync(anaClient, workspaceId);
+
+        // 1) Create recurring rule due today and run RUN_DUE twice -> generates exactly 1 expense
+        var dueDate = new DateOnly(2026, 12, 1);
+        var createRuleResp = await anaClient.PostAsJsonAsync(
+            $"/api/finance/workspaces/{workspaceId}/recurring",
+            new ManageRecurringExpensesCommand(
+                Guid.NewGuid(),
+                workspaceId,
+                RecurringActions.Create,
+                Title: "Internet fibra",
+                Frequency: "MONTHLY",
+                Interval: 1,
+                NextRunDate: dueDate,
+                Payers: [new ExpensePayerInput(FinanceAccounts.ForMember(anaId), 40m)],
+                Lines: [new ExpenseLineInput("Fibra mensual", 40m, "EQUAL", [new(anaId), new(luisId)])]));
+        createRuleResp.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var ruleId = (await createRuleResp.Content.ReadFromJsonAsync<ManageRecurringExpensesResponse>())!.AffectedRule!.RuleId;
+
+        var run1 = await (await anaClient.PostAsJsonAsync(
+            $"/api/finance/workspaces/{workspaceId}/recurring",
+            new ManageRecurringExpensesCommand(Guid.NewGuid(), workspaceId, RecurringActions.RunDue, AsOfDate: dueDate)))
+            .Content.ReadFromJsonAsync<ManageRecurringExpensesResponse>();
+        run1!.GeneratedExpenses.Count.ShouldBe(1);
+
+        var run2 = await (await anaClient.PostAsJsonAsync(
+            $"/api/finance/workspaces/{workspaceId}/recurring",
+            new ManageRecurringExpensesCommand(Guid.NewGuid(), workspaceId, RecurringActions.RunDue, AsOfDate: dueDate)))
+            .Content.ReadFromJsonAsync<ManageRecurringExpensesResponse>();
+        run2!.GeneratedExpenses.ShouldBeEmpty();
+
+        // Pause -> Resume -> Delete rule (must preserve previously generated expense)
+        (await anaClient.PostAsJsonAsync($"/api/finance/workspaces/{workspaceId}/recurring",
+            new ManageRecurringExpensesCommand(Guid.NewGuid(), workspaceId, RecurringActions.Pause, RuleId: ruleId))).StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await anaClient.PostAsJsonAsync($"/api/finance/workspaces/{workspaceId}/recurring",
+            new ManageRecurringExpensesCommand(Guid.NewGuid(), workspaceId, RecurringActions.Resume, RuleId: ruleId))).StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await anaClient.PostAsJsonAsync($"/api/finance/workspaces/{workspaceId}/recurring",
+            new ManageRecurringExpensesCommand(Guid.NewGuid(), workspaceId, RecurringActions.DeleteRule, RuleId: ruleId))).StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        // 2) Publish ShoppingTripCompletedIntegrationEvent via RabbitMQ -> Finance creates expense automatically!
+        var tripId = Guid.NewGuid();
+        var shoppingEvt = new ShoppingTripCompletedIntegrationEvent(
+            Guid.NewGuid(),
+            DateTimeOffset.UtcNow,
+            workspaceId,
+            tripId,
+            "Compra Lidl",
+            FinanceAccounts.ForMember(anaId),
+            36m,
+            [new ShoppingTripLineSnapshot("Despensa", 36m, "EQUAL", [anaId, luisId])]);
+
+        await PublishToRabbitMqAsync(shoppingEvt);
+        await PublishToRabbitMqAsync(shoppingEvt);
+
+        FinanceLedgerResponse? ledgerWithShopping = null;
+        for (var i = 0; i < 40; i++)
+        {
+            var current = await anaClient.GetFromJsonAsync<FinanceLedgerResponse>($"/api/finance/workspaces/{workspaceId}/ledger");
+            if (current is not null && current.RecentExpenses.Any(e => e.SourceRef == $"shopping:{tripId:D}"))
+            {
+                ledgerWithShopping = current;
+                break;
+            }
+
+            await Task.Delay(150);
+        }
+
+        ledgerWithShopping.ShouldNotBeNull();
+        ledgerWithShopping.RecentExpenses.Count(e => e.SourceRef == $"shopping:{tripId:D}").ShouldBe(1);
+        ledgerWithShopping.RecentExpenses.Count.ShouldBe(2); // 1 recurring + 1 shopping trip
+
+        // 3) Disable FINANCE via ModuleToggledIntegrationEvent -> returns 409 MODULE_DISABLED; re-enabling preserves all 2 expenses!
+        await PublishToRabbitMqAsync(new ModuleToggledIntegrationEvent(
+            Guid.NewGuid(), DateTimeOffset.UtcNow, workspaceId, ModuleNames.Finance, false));
+
+        HttpStatusCode disabledStatus = HttpStatusCode.OK;
+        for (var i = 0; i < 40; i++)
+        {
+            var probe = await anaClient.GetAsync(new Uri($"/api/finance/workspaces/{workspaceId}/summary", UriKind.Relative));
+            if (probe.StatusCode == HttpStatusCode.Conflict)
+            {
+                disabledStatus = probe.StatusCode;
+                (await probe.Content.ReadAsStringAsync()).ShouldContain("MODULE_DISABLED");
+                break;
+            }
+
+            await Task.Delay(150);
+        }
+
+        disabledStatus.ShouldBe(HttpStatusCode.Conflict);
+
+        await PublishToRabbitMqAsync(new ModuleToggledIntegrationEvent(
+            Guid.NewGuid(), DateTimeOffset.UtcNow, workspaceId, ModuleNames.Finance, true));
+
+        var restored = await WaitForFinanceSummaryAsync(anaClient, workspaceId);
+        restored.MemberBalances.Single(b => b.MemberId == anaId).NetBalance.ShouldBe(38m); // 20 + 18
+    }
+
+    private HttpClient CreateAuthenticatedClient(string userId, string email, string displayName)
+    {
+        var client = fixture.Factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Bearer",
+            DevJwtTokenGenerator.GenerateToken(userId, email, displayName));
+        return client;
+    }
+
+    private static async Task<FinanceSummaryResponse> WaitForFinanceSummaryAsync(HttpClient client, Guid workspaceId)
+    {
+        for (var i = 0; i < 40; i++)
+        {
+            var resp = await client.GetAsync(new Uri($"/api/finance/workspaces/{workspaceId}/summary", UriKind.Relative));
+            if (resp.StatusCode == HttpStatusCode.OK)
+            {
+                return (await resp.Content.ReadFromJsonAsync<FinanceSummaryResponse>())!;
+            }
+
+            await Task.Delay(150);
+        }
+
+        throw new TimeoutException($"Timed out waiting for Finance summary for workspace {workspaceId}.");
     }
 
     private async Task PublishToRabbitMqAsync<TEvent>(TEvent evt)

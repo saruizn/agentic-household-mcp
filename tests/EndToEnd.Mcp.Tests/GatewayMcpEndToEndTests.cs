@@ -2,11 +2,16 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
+using BuildingBlocks.Contracts;
 using BuildingBlocks.Infrastructure.Auth;
+using BuildingBlocks.Infrastructure.Messaging;
+using BuildingBlocks.Infrastructure.Persistence;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 using Npgsql;
+using RabbitMQ.Client;
 using Shouldly;
 using Testcontainers.PostgreSql;
 using Testcontainers.RabbitMq;
@@ -35,7 +40,6 @@ public sealed class FullStackMcpFixture : IAsyncLifetime
     {
         await Task.WhenAll(Postgres.StartAsync(), RabbitMq.StartAsync());
 
-        // Create isolated databases coredb and financedb in real PostgreSQL
         await using (var conn = new NpgsqlConnection(Postgres.GetConnectionString()))
         {
             await conn.OpenAsync();
@@ -191,31 +195,471 @@ public sealed class FullStackMcpFixture : IAsyncLifetime
 [Trait("Category", "E2E")]
 public sealed class GatewayMcpEndToEndTests(FullStackMcpFixture fixture) : IClassFixture<FullStackMcpFixture>
 {
-    private static readonly string[] InitialModules = ["CORE", "FINANCE"];
-    private static readonly string[] InitialAliases = ["Luis"];
+    private static readonly string[] CoreAndFinanceModules = ["CORE", "FINANCE"];
+    private static readonly string[] LuisOnlyAlias = ["Luis"];
+    private static readonly string[] LuisAndCarlosAliases = ["Luis", "Carlos"];
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     [Fact]
-    public async Task GatewayMcpShouldFederateCoreAndFinanceEnforceJwtPropagateEventsAndReturnAgentFirstContracts()
+    public async Task Scenario1GatewayAuthPlaygroundCatalogSharedPoolErrorContractAndYarpShouldWorkEndToEnd()
     {
-        // 1) Unauthenticated access to /mcp must be rejected (401)
+        // 1) Unauthenticated /mcp rejected with 401
         using var anonHttp = new HttpClient { BaseAddress = fixture.GatewayBaseUri };
         using var unauthReq = new HttpRequestMessage(HttpMethod.Post, "/mcp")
         {
-            Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json"),
+            Content = new StringContent("{}", Encoding.UTF8, "application/json"),
         };
         unauthReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         unauthReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
         var unauthResp = await anonHttp.SendAsync(unauthReq);
         unauthResp.StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
 
-        // 2) Playground Web UI is served at /
+        // 2) Playground UI served at /
         var playgroundHtml = await anonHttp.GetStringAsync(new Uri("/", UriKind.Relative));
         playgroundHtml.ShouldContain("Agentic Household MCP");
 
-        // 3) Connect official McpClient to Gateway /mcp with Ana's real JWT Bearer
-        var anaJwt = DevJwtTokenGenerator.GenerateToken("user-ana", "ana@example.com", "Ana");
+        var anaJwt = DevJwtTokenGenerator.GenerateToken("e2e-s1-ana", "ana@example.com", "Ana");
+        await using var mcpClient = await CreateMcpClientAsync(anaJwt);
+
+        // 3) Federated tools/list aggregates Core (4) + Finance (5) = 9 tools (< 15)
+        var tools = await mcpClient.ListToolsAsync();
+        tools.Count.ShouldBe(9);
+        tools.Count.ShouldBeLessThan(15);
+
+        // 4) Create workspace + wait for Outbox -> RabbitMQ -> Finance Inbox sync
+        var (workspaceId, anaMemberId, members) = await CreateSyncedWorkspaceAsync(mcpClient, "Piso E2E SharedPool", "Ana", LuisOnlyAlias);
+        var luisMemberId = members["Luis"];
+
+        // 5) Couple SHARED_POOL contributions + common grocery expense -> 0 personal debt
+        var contrib = await mcpClient.CallToolAsync("record_settlement", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["settlements"] = new[]
+            {
+                new { fromAccount = anaMemberId.ToString(), toAccount = "SHARED_POOL", amount = 1000m, note = "50% nómina Ana" },
+                new { fromAccount = luisMemberId.ToString(), toAccount = "SHARED_POOL", amount = 1200m, note = "50% nómina Luis" },
+            },
+        });
+        contrib.IsError.ShouldNotBe(true);
+
+        var grocery = await mcpClient.CallToolAsync("record_expense", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["title"] = "Súper semanal",
+            ["payers"] = new[] { new { account = "SHARED_POOL", amount = 85m } },
+            ["lines"] = new[] { new { description = "Compra común", amount = 85m, splitMode = "DEFAULT" } },
+        });
+        grocery.IsError.ShouldNotBe(true);
+
+        // 6) Deliberate mismatch error contract
+        var errorResult = await mcpClient.CallToolAsync("record_expense", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["title"] = "Ticket descuadrado",
+            ["payers"] = new[] { new { account = anaMemberId.ToString(), amount = 50m } },
+            ["lines"] = new[] { new { description = "Cena", amount = 60m, splitMode = "EQUAL" } },
+        });
+        errorResult.IsError.ShouldBe(true);
+        var errText = errorResult.Content.OfType<TextContentBlock>().Single().Text;
+        errText.ShouldContain("[EXPENSE_AMOUNT_MISMATCH]");
+        errText.ShouldContain("Siguiente paso sugerido:");
+
+        // 7) Verify final Finance summary + YARP reverse proxy
+        using var summaryDoc = await ReadJsonResourceAsync(mcpClient, $"finance://workspaces/{workspaceId}/summary");
+        summaryDoc.RootElement.GetProperty("sharedPoolBalance").GetDecimal().ShouldBe(2115m);
+        summaryDoc.RootElement.GetProperty("suggestedPaymentPlan").GetArrayLength().ShouldBe(0);
+
+        using var authHttp = new HttpClient { BaseAddress = fixture.GatewayBaseUri };
+        authHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", anaJwt);
+        (await authHttp.GetAsync(new Uri("/api/core/context/me", UriKind.Relative))).StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await authHttp.GetAsync(new Uri($"/api/finance/workspaces/{workspaceId}/summary", UriKind.Relative))).StatusCode.ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task Scenario2MultiUserInviteClaimRoleGovernanceUnlinkAndIdempotencyReplayOverMcp()
+    {
+        var anaJwt = DevJwtTokenGenerator.GenerateToken("e2e-s2-ana", "ana2@example.com", "Ana");
+        var luisJwt = DevJwtTokenGenerator.GenerateToken("e2e-s2-luis", "luis2@example.com", "Luis");
+        await using var anaMcp = await CreateMcpClientAsync(anaJwt);
+        await using var luisMcp = await CreateMcpClientAsync(luisJwt);
+
+        // Idempotent create_workspace replay with identical key returns identical workspaceId
+        var idemKey = Guid.NewGuid().ToString();
+        var createArgs = new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = idemKey,
+            ["name"] = "Piso MultiUser",
+            ["timeZone"] = "Europe/Madrid",
+            ["creatorAlias"] = "Ana",
+            ["initialModules"] = CoreAndFinanceModules,
+            ["initialMemberAliases"] = LuisOnlyAlias,
+        };
+        var first = await anaMcp.CallToolAsync("create_workspace", createArgs);
+        var replay = await anaMcp.CallToolAsync("create_workspace", createArgs);
+        first.IsError.ShouldNotBe(true);
+        replay.IsError.ShouldNotBe(true);
+
+        using var meDoc = await ReadJsonResourceAsync(anaMcp, "core://context/me");
+        meDoc.RootElement.GetProperty("workspaces").GetArrayLength().ShouldBe(1);
+        var workspaceId = meDoc.RootElement.GetProperty("workspaces")[0].GetProperty("workspaceId").GetGuid();
+
+        using var wsDoc = await ReadJsonResourceAsync(anaMcp, $"core://workspaces/{workspaceId}");
+        var luisMemberId = wsDoc.RootElement.GetProperty("members").EnumerateArray()
+            .Single(m => m.GetProperty("alias").GetString() == "Luis")
+            .GetProperty("memberId").GetGuid();
+
+        // Ana generates invite for MANAGED Luis
+        var genRes = await anaMcp.CallToolAsync("manage_member_link", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["action"] = "GENERATE_INVITE",
+            ["workspaceId"] = workspaceId.ToString(),
+            ["memberId"] = luisMemberId.ToString(),
+        });
+        genRes.IsError.ShouldNotBe(true);
+        var inviteCode = ExtractStructuredProperty(genRes, "inviteCode");
+        inviteCode.ShouldNotBeNullOrWhiteSpace();
+
+        // Luis claims invite from his own McpClient -> MANAGED -> LINKED
+        var claimRes = await luisMcp.CallToolAsync("manage_member_link", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["action"] = "CLAIM_INVITE",
+            ["inviteCode"] = inviteCode,
+        });
+        claimRes.IsError.ShouldNotBe(true);
+        claimRes.Content.OfType<TextContentBlock>().Single().Text.ShouldContain("LINKED");
+
+        // Wait for MemberLinkedIntegrationEvent to propagate to Finance so Luis can read Finance summary directly!
+        await WaitForFinanceResourceSuccessAsync(luisMcp, $"finance://workspaces/{workspaceId}/summary");
+
+        // Promote Luis to ADMIN and then unlink Luis back to MANAGED
+        var roleRes = await anaMcp.CallToolAsync("upsert_workspace_members", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["operations"] = new object[]
+            {
+                new { action = "CHANGE_ROLE", memberId = luisMemberId.ToString(), role = "ADMIN" },
+                new { action = "UNLINK_USER", memberId = luisMemberId.ToString() },
+            },
+        });
+        roleRes.IsError.ShouldNotBe(true);
+        roleRes.Content.OfType<TextContentBlock>().Single().Text.ShouldContain("UNLINKED_TO_MANAGED");
+    }
+
+    [Fact]
+    public async Task Scenario3ConfigureWeightsMultipayerMixedTicketAndAtomicVoidReplaceWithLedgerAudit()
+    {
+        var anaJwt = DevJwtTokenGenerator.GenerateToken("e2e-s3-ana", "ana3@example.com", "Ana");
+        await using var anaMcp = await CreateMcpClientAsync(anaJwt);
+
+        var (workspaceId, anaId, members) = await CreateSyncedWorkspaceAsync(anaMcp, "Piso Ticket Mixto", "Ana", LuisAndCarlosAliases);
+        var luisId = members["Luis"];
+        var carlosId = members["Carlos"];
+
+        // Configure 60/40 weights between Ana & Luis
+        var cfgRes = await anaMcp.CallToolAsync("configure_finance_workspace", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["currency"] = "EUR",
+            ["defaultSplitRule"] = "WEIGHTS",
+            ["defaultWeights"] = new[]
+            {
+                new { memberId = anaId.ToString(), weight = 60m },
+                new { memberId = luisId.ToString(), weight = 40m },
+            },
+        });
+        cfgRes.IsError.ShouldNotBe(true);
+
+        // Record multipayer mixed ticket (95 EUR: Ana paid 65, Luis paid 30)
+        var expRes = await anaMcp.CallToolAsync("record_expense", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["title"] = "Súper mixto",
+            ["payers"] = new[]
+            {
+                new { account = anaId.ToString(), amount = 65m },
+                new { account = luisId.ToString(), amount = 30m },
+            },
+            ["lines"] = new object[]
+            {
+                new { description = "Comida común (pesos)", amount = 50m, splitMode = "DEFAULT" },
+                new { description = "Capricho Carlos", amount = 15m, splitMode = "EXACT", participants = new[] { new { memberId = carlosId.ToString(), weightOrAmount = 15m } } },
+                new { description = "Bebidas 3", amount = 30m, splitMode = "EQUAL" },
+            },
+        });
+        expRes.IsError.ShouldNotBe(true);
+        var originalExpenseId = ExtractStructuredProperty(expRes, "expenseId");
+
+        // Atomic void + replacement correction via void_or_correct_entry (correcting total to 80 EUR equal)
+        var voidRes = await anaMcp.CallToolAsync("void_or_correct_entry", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["entryId"] = originalExpenseId,
+            ["reason"] = "Ticket corregido tras devolución",
+            ["replacementExpense"] = new
+            {
+                title = "Súper corregido",
+                payers = new[] { new { account = anaId.ToString(), amount = 90m } },
+                lines = new[] { new { description = "Compra corregida", amount = 90m, splitMode = "EQUAL" } },
+            },
+        });
+        voidRes.IsError.ShouldNotBe(true);
+
+        // Verify append-only ledger shows BOTH VOIDED original and ACTIVE replacement linked together
+        using var ledgerDoc = await ReadJsonResourceAsync(anaMcp, $"finance://workspaces/{workspaceId}/ledger");
+        var expenses = ledgerDoc.RootElement.GetProperty("recentExpenses").EnumerateArray().ToList();
+        expenses.Count.ShouldBe(2);
+        expenses.ShouldContain(e => e.GetProperty("status").GetString() == "VOIDED" && e.GetProperty("replacedByEntryId").GetString() != null);
+        expenses.ShouldContain(e => e.GetProperty("status").GetString() == "ACTIVE" && e.GetProperty("replacesEntryId").GetString() == originalExpenseId);
+
+        using var summaryDoc = await ReadJsonResourceAsync(anaMcp, $"finance://workspaces/{workspaceId}/summary");
+        var anaBalance = summaryDoc.RootElement.GetProperty("memberBalances").EnumerateArray()
+            .Single(m => m.GetProperty("alias").GetString() == "Ana")
+            .GetProperty("netBalance").GetDecimal();
+        anaBalance.ShouldBe(60m); // paid 90, share 30 -> +60
+    }
+
+    [Fact]
+    public async Task Scenario4RecurringExpenseRunDueCoreArchiveAutoPauseAndArchivedMemberSettlement()
+    {
+        var anaJwt = DevJwtTokenGenerator.GenerateToken("e2e-s4-ana", "ana4@example.com", "Ana");
+        await using var anaMcp = await CreateMcpClientAsync(anaJwt);
+
+        var (workspaceId, anaId, members) = await CreateSyncedWorkspaceAsync(anaMcp, "Piso Recurrentes", "Ana", LuisOnlyAlias);
+        var luisId = members["Luis"];
+
+        // Create monthly rent recurring rule & run RUN_DUE
+        var createRec = await anaMcp.CallToolAsync("manage_recurring_expenses", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["action"] = "CREATE",
+            ["title"] = "Alquiler mensual",
+            ["frequency"] = "MONTHLY",
+            ["interval"] = 1,
+            ["nextRunDate"] = "2026-12-01",
+            ["payers"] = new[] { new { account = anaId.ToString(), amount = 800m } },
+            ["lines"] = new[] { new { description = "Alquiler", amount = 800m, splitMode = "EQUAL", participants = new[] { new { memberId = anaId.ToString() }, new { memberId = luisId.ToString() } } } },
+        });
+        createRec.IsError.ShouldNotBe(true);
+
+        var runDue = await anaMcp.CallToolAsync("manage_recurring_expenses", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["action"] = "RUN_DUE",
+            ["asOfDate"] = "2026-12-01",
+        });
+        runDue.IsError.ShouldNotBe(true);
+        runDue.Content.OfType<TextContentBlock>().Single().Text.ShouldContain("Alquiler mensual");
+
+        // Archive Luis in Core (with forceArchive=true to guarantee soft ARCHIVED) -> RabbitMQ auto-pauses rule in Finance!
+        var archiveRes = await anaMcp.CallToolAsync("upsert_workspace_members", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["operations"] = new[] { new { action = "ARCHIVE", memberId = luisId.ToString(), forceArchive = true } },
+        });
+        archiveRes.IsError.ShouldNotBe(true);
+        archiveRes.Content.OfType<TextContentBlock>().Single().Text.ShouldContain("[ADVERTENCIA]");
+
+        // Wait until Finance summary surfaces auto-pause & archived member pending debt alerts
+        JsonDocument? alertedSummary = null;
+        for (var i = 0; i < 40; i++)
+        {
+            var doc = await ReadJsonResourceAsync(anaMcp, $"finance://workspaces/{workspaceId}/summary");
+            var alerts = doc.RootElement.GetProperty("alerts").EnumerateArray().Select(a => a.GetString() ?? "").ToList();
+            if (alerts.Any(a => a.Contains("auto-pausada", StringComparison.OrdinalIgnoreCase)))
+            {
+                alertedSummary = doc;
+                break;
+            }
+
+            doc.Dispose();
+            await Task.Delay(200);
+        }
+
+        alertedSummary.ShouldNotBeNull();
+        alertedSummary.Dispose();
+
+        // Archived Luis CAN settle his 400 EUR pending rent balance!
+        var settleRes = await anaMcp.CallToolAsync("record_settlement", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["settlements"] = new[] { new { fromAccount = luisId.ToString(), toAccount = anaId.ToString(), amount = 400m, note = "Alquiler final" } },
+        });
+        settleRes.IsError.ShouldNotBe(true);
+
+        using var finalSummary = await ReadJsonResourceAsync(anaMcp, $"finance://workspaces/{workspaceId}/summary");
+        finalSummary.RootElement.GetProperty("suggestedPaymentPlan").GetArrayLength().ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task Scenario5ModuleToggleDisablesAndRestoresFinanceWithSharedNotesViaCore()
+    {
+        var anaJwt = DevJwtTokenGenerator.GenerateToken("e2e-s5-ana", "ana5@example.com", "Ana");
+        await using var anaMcp = await CreateMcpClientAsync(anaJwt);
+
+        var (workspaceId, anaId, members) = await CreateSyncedWorkspaceAsync(anaMcp, "Piso Modulos", "Ana", LuisOnlyAlias);
+        var luisId = members["Luis"];
+
+        // Record an expense before disabling FINANCE
+        var expRes = await anaMcp.CallToolAsync("record_expense", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["title"] = "Wifi",
+            ["payers"] = new[] { new { account = anaId.ToString(), amount = 30m } },
+            ["lines"] = new[] { new { description = "Fibra", amount = 30m, splitMode = "EQUAL" } },
+        });
+        expRes.IsError.ShouldNotBe(true);
+
+        // Disable FINANCE and add shared workspace + member notes via update_workspace_context
+        var disableRes = await anaMcp.CallToolAsync("update_workspace_context", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["moduleToggles"] = new[] { new { moduleName = "FINANCE", isEnabled = false } },
+            ["notesToAdd"] = new object[]
+            {
+                new { content = "Reciclaje separado por colores" },
+                new { content = "Luis es vegetariano", memberId = luisId.ToString() },
+            },
+        });
+        disableRes.IsError.ShouldNotBe(true);
+
+        // Wait until Finance reflects MODULE_DISABLED (polling read-only resource first so no stray write lands before RabbitMQ sync)
+        var summaryDisabled = false;
+        for (var i = 0; i < 40; i++)
+        {
+            using var doc = await ReadJsonResourceAsync(anaMcp, $"finance://workspaces/{workspaceId}/summary");
+            if (doc.RootElement.TryGetProperty("error", out var errProp) &&
+                (errProp.GetString()?.Contains("[MODULE_DISABLED]", StringComparison.Ordinal) ?? false))
+            {
+                summaryDisabled = true;
+                break;
+            }
+
+            await Task.Delay(150);
+        }
+
+        summaryDisabled.ShouldBeTrue();
+
+        var writeWhileDisabled = await anaMcp.CallToolAsync("record_expense", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["title"] = "Debe fallar",
+            ["payers"] = new[] { new { account = anaId.ToString(), amount = 10m } },
+            ["lines"] = new[] { new { description = "Test", amount = 10m, splitMode = "EQUAL" } },
+        });
+        writeWhileDisabled.IsError.ShouldBe(true);
+        writeWhileDisabled.Content.OfType<TextContentBlock>().Single().Text.ShouldContain("[MODULE_DISABLED]");
+
+        // Re-enable FINANCE -> historical Wifi expense (15 EUR net) is preserved intact!
+        var enableRes = await anaMcp.CallToolAsync("update_workspace_context", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["moduleToggles"] = new[] { new { moduleName = "FINANCE", isEnabled = true } },
+        });
+        enableRes.IsError.ShouldNotBe(true);
+
+        using var restoredDoc = await WaitForFinanceResourceSuccessAsync(anaMcp, $"finance://workspaces/{workspaceId}/summary");
+        var anaNet = restoredDoc.RootElement.GetProperty("memberBalances").EnumerateArray()
+            .Single(m => m.GetProperty("alias").GetString() == "Ana")
+            .GetProperty("netBalance").GetDecimal();
+        anaNet.ShouldBe(15m);
+
+        using var coreWs = await ReadJsonResourceAsync(anaMcp, $"core://workspaces/{workspaceId}");
+        coreWs.RootElement.GetProperty("workspaceNotes").GetArrayLength().ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Scenario6CrossModuleShoppingTripCompletedAndPersonalExpenseOnSharedPoolCardRepayment()
+    {
+        var anaJwt = DevJwtTokenGenerator.GenerateToken("e2e-s6-ana", "ana6@example.com", "Ana");
+        await using var anaMcp = await CreateMcpClientAsync(anaJwt);
+
+        var (workspaceId, anaId, members) = await CreateSyncedWorkspaceAsync(anaMcp, "Piso Compras", "Ana", LuisOnlyAlias);
+        var luisId = members["Luis"];
+
+        // 1) Simulate future Pantry module publishing ShoppingTripCompletedIntegrationEvent onto live RabbitMQ
+        var tripId = Guid.NewGuid();
+        await PublishRabbitMqEventAsync(new ShoppingTripCompletedIntegrationEvent(
+            Guid.NewGuid(),
+            DateTimeOffset.UtcNow,
+            workspaceId,
+            tripId,
+            "Compra Mercadona (Pantry)",
+            anaId.ToString("D"),
+            50m,
+            [new ShoppingTripLineSnapshot("Despensa común", 50m, "EQUAL", [anaId, luisId])]));
+
+        // Wait for Finance to materialize the automatic expense and inspect via Gateway /mcp ledger
+        JsonDocument? ledgerDoc = null;
+        for (var i = 0; i < 40; i++)
+        {
+            var doc = await ReadJsonResourceAsync(anaMcp, $"finance://workspaces/{workspaceId}/ledger");
+            if (doc.RootElement.GetProperty("recentExpenses").EnumerateArray()
+                .Any(e => e.GetProperty("sourceRef").GetString() == $"shopping:{tripId:D}"))
+            {
+                ledgerDoc = doc;
+                break;
+            }
+
+            doc.Dispose();
+            await Task.Delay(200);
+        }
+
+        ledgerDoc.ShouldNotBeNull();
+        ledgerDoc.Dispose();
+
+        // 2) Personal expense paid with SHARED_POOL card -> creates Ana -> SHARED_POOL repayment suggestion, then repaid!
+        var personalPool = await anaMcp.CallToolAsync("record_expense", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["title"] = "Farmacia personal Ana (tarjeta común)",
+            ["payers"] = new[] { new { account = "SHARED_POOL", amount = 20m } },
+            ["lines"] = new[] { new { description = "Solo Ana", amount = 20m, splitMode = "EXACT", participants = new[] { new { memberId = anaId.ToString(), weightOrAmount = 20m } } } },
+        });
+        personalPool.IsError.ShouldNotBe(true);
+
+        using var midSummary = await ReadJsonResourceAsync(anaMcp, $"finance://workspaces/{workspaceId}/summary");
+        midSummary.RootElement.GetProperty("suggestedPaymentPlan").EnumerateArray()
+            .ShouldContain(t => t.GetProperty("fromAccount").GetString() == anaId.ToString("D") &&
+                                t.GetProperty("toAccount").GetString() == "SHARED_POOL" &&
+                                t.GetProperty("amount").GetDecimal() == 20m);
+
+        var repayRes = await anaMcp.CallToolAsync("record_settlement", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["settlements"] = new[] { new { fromAccount = anaId.ToString(), toAccount = "SHARED_POOL", amount = 20m, note = "Reposición farmacia" } },
+        });
+        repayRes.IsError.ShouldNotBe(true);
+
+        using var afterRepay = await ReadJsonResourceAsync(anaMcp, $"finance://workspaces/{workspaceId}/summary");
+        afterRepay.RootElement.GetProperty("sharedPoolBalance").GetDecimal().ShouldBe(0m);
+        afterRepay.RootElement.GetProperty("suggestedPaymentPlan").EnumerateArray()
+            .Any(t => t.GetProperty("toAccount").GetString() == "SHARED_POOL")
+            .ShouldBeFalse();
+    }
+
+    private async Task<McpClient> CreateMcpClientAsync(string jwt)
+    {
         var httpClient = new HttpClient();
-        httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", anaJwt);
+        httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
 
         var transport = new HttpClientTransport(
             new HttpClientTransportOptions
@@ -226,136 +670,101 @@ public sealed class GatewayMcpEndToEndTests(FullStackMcpFixture fixture) : IClas
             httpClient,
             ownsHttpClient: true);
 
-        await using var mcpClient = await McpClient.CreateAsync(transport);
+        return await McpClient.CreateAsync(transport);
+    }
 
-        // 4) Federated tools/list must aggregate Core (4) + Finance (5) = 9 tools (< 15 budget!)
-        var tools = await mcpClient.ListToolsAsync();
-        tools.Count.ShouldBe(9);
-        tools.Count.ShouldBeLessThan(15);
-        var toolNames = tools.Select(t => t.Name).ToHashSet(StringComparer.Ordinal);
-        toolNames.ShouldContain("create_workspace");
-        toolNames.ShouldContain("upsert_workspace_members");
-        toolNames.ShouldContain("manage_member_link");
-        toolNames.ShouldContain("update_workspace_context");
-        toolNames.ShouldContain("configure_finance_workspace");
-        toolNames.ShouldContain("record_expense");
-        toolNames.ShouldContain("void_or_correct_entry");
-        toolNames.ShouldContain("record_settlement");
-        toolNames.ShouldContain("manage_recurring_expenses");
-
-        // 5) Create workspace via Gateway /mcp -> routed to Core.Host
-        var createResult = await mcpClient.CallToolAsync(
-            "create_workspace",
-            new Dictionary<string, object?>
-            {
-                ["idempotencyKey"] = Guid.NewGuid().ToString(),
-                ["name"] = "Piso E2E",
-                ["timeZone"] = "Europe/Madrid",
-                ["creatorAlias"] = "Ana",
-                ["initialModules"] = InitialModules,
-                ["initialMemberAliases"] = InitialAliases,
-            });
+    private static async Task<(Guid WorkspaceId, Guid CreatorMemberId, Dictionary<string, Guid> MembersByAlias)> CreateSyncedWorkspaceAsync(
+        McpClient mcpClient,
+        string name,
+        string creatorAlias,
+        string[] managedAliases)
+    {
+        var createResult = await mcpClient.CallToolAsync("create_workspace", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["name"] = name,
+            ["timeZone"] = "Europe/Madrid",
+            ["creatorAlias"] = creatorAlias,
+            ["initialModules"] = CoreAndFinanceModules,
+            ["initialMemberAliases"] = managedAliases,
+        });
 
         createResult.IsError.ShouldNotBe(true);
-        var createText = createResult.Content.OfType<TextContentBlock>().Single().Text;
-        createText.ShouldContain("### 1. Confirmación y Diff");
-        createText.ShouldContain("### 2. Desglose del Dominio");
-        createText.ShouldContain("### 3. Advertencias y Estado Resumido");
+        var text = createResult.Content.OfType<TextContentBlock>().Single().Text;
+        text.ShouldContain("### 1. Confirmación y Diff");
+        text.ShouldContain("### 2. Desglose del Dominio");
+        text.ShouldContain("### 3. Advertencias y Estado Resumido");
 
-        // 6) Read core://context/me via Gateway /mcp to obtain workspaceId & memberIds
-        var meResource = await mcpClient.ReadResourceAsync("core://context/me");
-        var meJson = meResource.Contents.OfType<TextResourceContents>().Single().Text;
-        using var meDoc = JsonDocument.Parse(meJson);
-        var firstWs = meDoc.RootElement.GetProperty("workspaces")[0];
-        var workspaceId = firstWs.GetProperty("workspaceId").GetGuid();
-        var anaMemberId = firstWs.GetProperty("myMemberId").GetGuid();
+        var workspaceId = Guid.Parse(ExtractStructuredProperty(createResult, "workspaceId"));
+        using var wsDoc = await ReadJsonResourceAsync(mcpClient, $"core://workspaces/{workspaceId}");
+        var membersByAlias = wsDoc.RootElement.GetProperty("members").EnumerateArray()
+            .ToDictionary(
+                m => m.GetProperty("alias").GetString()!,
+                m => m.GetProperty("memberId").GetGuid(),
+                StringComparer.OrdinalIgnoreCase);
 
-        var wsResource = await mcpClient.ReadResourceAsync($"core://workspaces/{workspaceId}");
-        var wsJson = wsResource.Contents.OfType<TextResourceContents>().Single().Text;
-        using var wsDoc = JsonDocument.Parse(wsJson);
-        var luisMemberId = wsDoc.RootElement.GetProperty("members")
-            .EnumerateArray()
-            .Single(m => m.GetProperty("alias").GetString() == "Luis")
-            .GetProperty("memberId").GetGuid();
+        using var synced = await WaitForFinanceResourceSuccessAsync(mcpClient, $"finance://workspaces/{workspaceId}/summary");
+        return (workspaceId, membersByAlias[creatorAlias], membersByAlias);
+    }
 
-        // 7) Wait for Core Outbox -> RabbitMQ -> Finance Inbox to project the workspace into Finance.Host!
-        JsonDocument? summaryDoc = null;
+    private static async Task<JsonDocument> ReadJsonResourceAsync(McpClient mcpClient, string uri)
+    {
+        var res = await mcpClient.ReadResourceAsync(uri);
+        var text = res.Contents.OfType<TextResourceContents>().Single().Text;
+        return JsonDocument.Parse(text);
+    }
+
+    private static async Task<JsonDocument> WaitForFinanceResourceSuccessAsync(McpClient mcpClient, string uri)
+    {
         for (var i = 0; i < 40; i++)
         {
-            var finRes = await mcpClient.ReadResourceAsync($"finance://workspaces/{workspaceId}/summary");
-            var finText = finRes.Contents.OfType<TextResourceContents>().Single().Text;
-            var doc = JsonDocument.Parse(finText);
+            var doc = await ReadJsonResourceAsync(mcpClient, uri);
             if (!doc.RootElement.TryGetProperty("error", out _))
             {
-                summaryDoc = doc;
-                break;
+                return doc;
             }
 
             doc.Dispose();
             await Task.Delay(200);
         }
 
-        summaryDoc.ShouldNotBeNull();
-        summaryDoc.Dispose();
+        throw new TimeoutException($"Timed out waiting for Finance resource '{uri}' to become available.");
+    }
 
-        // 8) Contribute to SHARED_POOL + pay common grocery from SHARED_POOL via Gateway /mcp -> Finance.Host
-        var contribResult = await mcpClient.CallToolAsync(
-            "record_settlement",
-            new Dictionary<string, object?>
-            {
-                ["idempotencyKey"] = Guid.NewGuid().ToString(),
-                ["workspaceId"] = workspaceId.ToString(),
-                ["settlements"] = new[]
-                {
-                    new { fromAccount = anaMemberId.ToString(), toAccount = "SHARED_POOL", amount = 1000m, note = "50% nómina Ana" },
-                    new { fromAccount = luisMemberId.ToString(), toAccount = "SHARED_POOL", amount = 1200m, note = "50% nómina Luis" },
-                },
-            });
+    private static string ExtractStructuredProperty(CallToolResult result, string propertyName)
+    {
+        var text = result.Content.OfType<TextContentBlock>().Single().Text;
+        var start = text.IndexOf("```json", StringComparison.Ordinal);
+        start.ShouldBeGreaterThanOrEqualTo(0);
+        var jsonStart = text.IndexOf('\n', start) + 1;
+        var jsonEnd = text.IndexOf("```", jsonStart, StringComparison.Ordinal);
+        var json = text[jsonStart..jsonEnd].Trim();
 
-        contribResult.IsError.ShouldNotBe(true);
+        using var doc = JsonDocument.Parse(json);
+        return doc.RootElement.GetProperty(propertyName).GetString()!;
+    }
 
-        var poolExpenseResult = await mcpClient.CallToolAsync(
-            "record_expense",
-            new Dictionary<string, object?>
-            {
-                ["idempotencyKey"] = Guid.NewGuid().ToString(),
-                ["workspaceId"] = workspaceId.ToString(),
-                ["title"] = "Súper semanal",
-                ["payers"] = new[] { new { account = "SHARED_POOL", amount = 85m } },
-                ["lines"] = new[] { new { description = "Compra común", amount = 85m, splitMode = "DEFAULT" } },
-            });
+    private async Task PublishRabbitMqEventAsync<TEvent>(TEvent evt)
+        where TEvent : IIntegrationEvent
+    {
+        var factory = new ConnectionFactory { Uri = new Uri(fixture.RabbitMq.GetConnectionString()) };
+        await using var conn = await factory.CreateConnectionAsync();
+        await using var ch = await conn.CreateChannelAsync();
+        await ch.ExchangeDeclareAsync(RabbitMqOptions.DefaultExchangeName, ExchangeType.Topic, durable: true);
 
-        poolExpenseResult.IsError.ShouldNotBe(true);
+        var props = new BasicProperties
+        {
+            MessageId = evt.EventId.ToString(),
+            Type = typeof(TEvent).Name,
+            ContentType = "application/json",
+            DeliveryMode = DeliveryModes.Persistent,
+        };
 
-        // 9) Deliberate business error: payers != lines -> must return isError=true with [EXPENSE_AMOUNT_MISMATCH]
-        var errorResult = await mcpClient.CallToolAsync(
-            "record_expense",
-            new Dictionary<string, object?>
-            {
-                ["idempotencyKey"] = Guid.NewGuid().ToString(),
-                ["workspaceId"] = workspaceId.ToString(),
-                ["title"] = "Ticket descuadrado",
-                ["payers"] = new[] { new { account = anaMemberId.ToString(), amount = 50m } },
-                ["lines"] = new[] { new { description = "Cena", amount = 60m, splitMode = "EQUAL" } },
-            });
-
-        errorResult.IsError.ShouldBe(true);
-        var errorText = errorResult.Content.OfType<TextContentBlock>().Single().Text;
-        errorText.ShouldContain("[EXPENSE_AMOUNT_MISMATCH]");
-        errorText.ShouldContain("Siguiente paso sugerido:");
-
-        // 10) Verify finance://workspaces/{id}/summary reflects 2115.00 EUR in SHARED_POOL and zero personal debts
-        var finalSummaryRes = await mcpClient.ReadResourceAsync($"finance://workspaces/{workspaceId}/summary");
-        using var finalDoc = JsonDocument.Parse(finalSummaryRes.Contents.OfType<TextResourceContents>().Single().Text);
-        finalDoc.RootElement.GetProperty("sharedPoolBalance").GetDecimal().ShouldBe(2115m);
-        finalDoc.RootElement.GetProperty("suggestedPaymentPlan").GetArrayLength().ShouldBe(0);
-
-        // 11) Verify YARP reverse proxy routes /api/core/* and /api/finance/* with JWT
-        using var authHttp = new HttpClient { BaseAddress = fixture.GatewayBaseUri };
-        authHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", anaJwt);
-        var yarpCore = await authHttp.GetAsync(new Uri("/api/core/context/me", UriKind.Relative));
-        var yarpFinance = await authHttp.GetAsync(new Uri($"/api/finance/workspaces/{workspaceId}/summary", UriKind.Relative));
-        yarpCore.StatusCode.ShouldBe(HttpStatusCode.OK);
-        yarpFinance.StatusCode.ShouldBe(HttpStatusCode.OK);
+        await ch.BasicPublishAsync(
+            RabbitMqOptions.DefaultExchangeName,
+            IntegrationEventRouting.ToRoutingKey<TEvent>(),
+            mandatory: false,
+            basicProperties: props,
+            body: Encoding.UTF8.GetBytes(JsonSerializer.Serialize(evt, JsonOptions)));
     }
 }

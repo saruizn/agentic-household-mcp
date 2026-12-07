@@ -74,106 +74,114 @@ public static class DebtSimplifier
         var personalBalances = new Dictionary<Guid, long>();
         var poolPersonalDebt = new Dictionary<Guid, long>();
 
-        foreach (var expense in expenses.Where(e => e.Status == LedgerEntryStatus.Active))
+        var timeline = new List<(DateTimeOffset Timestamp, int Order, Expense? Expense, Settlement? Settlement)>();
+        foreach (var e in expenses.Where(e => e.Status == LedgerEntryStatus.Active))
         {
-            var poolPaidCents = expense.Payers
-                .Where(p => FinanceAccounts.IsSharedPool(p.Account))
-                .Sum(p => p.AmountCents);
+            timeline.Add((e.OccurredAtUtc, 1, e, null));
+        }
 
-            sharedPoolBalance -= poolPaidCents;
+        foreach (var s in settlements.Where(s => s.Status == LedgerEntryStatus.Active))
+        {
+            // Order: prior contributions (0) before same-timestamp expenses (1) before same-timestamp repayments (2)
+            var order = s.Kind == SettlementKind.PoolContribution ? 0 : 2;
+            timeline.Add((s.SettledAtUtc, order, null, s));
+        }
 
-            foreach (var payer in expense.Payers)
+        foreach (var item in timeline.OrderBy(t => t.Timestamp).ThenBy(t => t.Order))
+        {
+            if (item.Expense is { } expense)
             {
-                if (FinanceAccounts.TryParseMemberId(payer.Account, out var payerMemberId))
+                var poolPaidCents = expense.Payers
+                    .Where(p => FinanceAccounts.IsSharedPool(p.Account))
+                    .Sum(p => p.AmountCents);
+
+                sharedPoolBalance -= poolPaidCents;
+
+                foreach (var payer in expense.Payers)
                 {
-                    AddBalance(personalBalances, payerMemberId, payer.AmountCents);
+                    if (FinanceAccounts.TryParseMemberId(payer.Account, out var payerMemberId))
+                    {
+                        AddBalance(personalBalances, payerMemberId, payer.AmountCents);
+                    }
+                }
+
+                var totalAllocatedToMembers = 0L;
+                foreach (var line in expense.Lines)
+                {
+                    if (line.SplitMode == LineSplitMode.SharedPool)
+                    {
+                        continue;
+                    }
+
+                    foreach (var alloc in line.Allocations)
+                    {
+                        totalAllocatedToMembers += alloc.AmountCents;
+                        if (poolPaidCents > 0 && expense.Payers.All(p => FinanceAccounts.IsSharedPool(p.Account)))
+                        {
+                            AddBalance(poolPersonalDebt, alloc.MemberId, alloc.AmountCents);
+                        }
+                        else
+                        {
+                            AddBalance(personalBalances, alloc.MemberId, -alloc.AmountCents);
+                        }
+                    }
+                }
+
+                var memberPaidCents = expense.TotalCents - poolPaidCents;
+                if (poolPaidCents > 0 && memberPaidCents > 0 && totalAllocatedToMembers < memberPaidCents)
+                {
+                    var diff = memberPaidCents - totalAllocatedToMembers;
+                    foreach (var payer in expense.Payers.Where(p => FinanceAccounts.TryParseMemberId(p.Account, out _)))
+                    {
+                        if (FinanceAccounts.TryParseMemberId(payer.Account, out var mid))
+                        {
+                            var deduction = Math.Min(diff, payer.AmountCents);
+                            AddBalance(personalBalances, mid, -deduction);
+                            AddBalance(poolPersonalDebt, mid, -deduction);
+                            diff -= deduction;
+                        }
+                    }
                 }
             }
-
-            var totalAllocatedToMembers = 0L;
-            foreach (var line in expense.Lines)
+            else if (item.Settlement is { } settlement)
             {
-                if (line.SplitMode == LineSplitMode.SharedPool)
-                {
-                    continue;
-                }
+                var fromIsPool = FinanceAccounts.IsSharedPool(settlement.FromAccount);
+                var toIsPool = FinanceAccounts.IsSharedPool(settlement.ToAccount);
 
-                foreach (var alloc in line.Allocations)
+                if (!fromIsPool && !toIsPool &&
+                    FinanceAccounts.TryParseMemberId(settlement.FromAccount, out var fromId) &&
+                    FinanceAccounts.TryParseMemberId(settlement.ToAccount, out var toId))
                 {
-                    totalAllocatedToMembers += alloc.AmountCents;
-                    if (poolPaidCents > 0 && expense.Payers.All(p => FinanceAccounts.IsSharedPool(p.Account)))
+                    AddBalance(personalBalances, fromId, settlement.AmountCents);
+                    AddBalance(personalBalances, toId, -settlement.AmountCents);
+                }
+                else if (!fromIsPool && toIsPool &&
+                         FinanceAccounts.TryParseMemberId(settlement.FromAccount, out var contributorId))
+                {
+                    sharedPoolBalance += settlement.AmountCents;
+                    if (poolPersonalDebt.TryGetValue(contributorId, out var owed) && owed > 0)
                     {
-                        // Personal expense paid with shared pool card: member owes shared pool directly
-                        AddBalance(poolPersonalDebt, alloc.MemberId, alloc.AmountCents);
+                        var repaid = Math.Min(owed, settlement.AmountCents);
+                        poolPersonalDebt[contributorId] = owed - repaid;
+                        var contribution = settlement.AmountCents - repaid;
+                        if (contribution > 0)
+                        {
+                            AddBalance(poolContributions, contributorId, contribution);
+                        }
                     }
                     else
                     {
-                        AddBalance(personalBalances, alloc.MemberId, -alloc.AmountCents);
+                        AddBalance(poolContributions, contributorId, settlement.AmountCents);
                     }
                 }
-            }
-
-            // Mixed case: partly paid by member(s) and partly by SHARED_POOL for common items
-            var memberPaidCents = expense.TotalCents - poolPaidCents;
-            if (poolPaidCents > 0 && memberPaidCents > 0 && totalAllocatedToMembers < memberPaidCents)
-            {
-                // Ensure zero-sum personal balances when pool covers common lines and member covered part of common expense
-                // Unallocated member contribution is treated as reimbursable from pool
-                var diff = memberPaidCents - totalAllocatedToMembers;
-                foreach (var payer in expense.Payers.Where(p => FinanceAccounts.TryParseMemberId(p.Account, out _)))
+                else if (fromIsPool && !toIsPool &&
+                         FinanceAccounts.TryParseMemberId(settlement.ToAccount, out var recipientId))
                 {
-                    if (FinanceAccounts.TryParseMemberId(payer.Account, out var mid))
+                    sharedPoolBalance -= settlement.AmountCents;
+                    if (poolPersonalDebt.TryGetValue(recipientId, out var credit) && credit < 0)
                     {
-                        var deduction = Math.Min(diff, payer.AmountCents);
-                        AddBalance(personalBalances, mid, -deduction);
-                        AddBalance(poolPersonalDebt, mid, -deduction);
-                        diff -= deduction;
+                        poolPersonalDebt[recipientId] = credit + Math.Min(-credit, settlement.AmountCents);
                     }
-                }
-            }
-        }
-
-        foreach (var settlement in settlements.Where(s => s.Status == LedgerEntryStatus.Active))
-        {
-            var fromIsPool = FinanceAccounts.IsSharedPool(settlement.FromAccount);
-            var toIsPool = FinanceAccounts.IsSharedPool(settlement.ToAccount);
-
-            if (!fromIsPool && !toIsPool &&
-                FinanceAccounts.TryParseMemberId(settlement.FromAccount, out var fromId) &&
-                FinanceAccounts.TryParseMemberId(settlement.ToAccount, out var toId))
-            {
-                // Member -> Member settlement reduces debtor's negative balance and creditor's positive balance
-                AddBalance(personalBalances, fromId, settlement.AmountCents);
-                AddBalance(personalBalances, toId, -settlement.AmountCents);
-            }
-            else if (!fromIsPool && toIsPool &&
-                     FinanceAccounts.TryParseMemberId(settlement.FromAccount, out var contributorId))
-            {
-                // Member -> SHARED_POOL: increases pool balance; offsets personal pool debt first, rest counts as contribution
-                sharedPoolBalance += settlement.AmountCents;
-                if (poolPersonalDebt.TryGetValue(contributorId, out var owed) && owed > 0)
-                {
-                    var repaid = Math.Min(owed, settlement.AmountCents);
-                    poolPersonalDebt[contributorId] = owed - repaid;
-                    var contribution = settlement.AmountCents - repaid;
-                    if (contribution > 0)
-                    {
-                        AddBalance(poolContributions, contributorId, contribution);
-                    }
-                }
-                else
-                {
-                    AddBalance(poolContributions, contributorId, settlement.AmountCents);
-                }
-            }
-            else if (fromIsPool && !toIsPool &&
-                     FinanceAccounts.TryParseMemberId(settlement.ToAccount, out var recipientId))
-            {
-                // SHARED_POOL -> Member: reimbursement or withdrawal from pool
-                sharedPoolBalance -= settlement.AmountCents;
-                if (poolPersonalDebt.TryGetValue(recipientId, out var credit) && credit < 0)
-                {
-                    poolPersonalDebt[recipientId] = credit + Math.Min(-credit, settlement.AmountCents);
                 }
             }
         }

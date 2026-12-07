@@ -1,3 +1,8 @@
+using BuildingBlocks.Application.Abstractions;
+using BuildingBlocks.Contracts;
+using BuildingBlocks.Domain;
+using Finance.Application.Abstractions;
+using Finance.Application.Features.ConsumeExternalEvents;
 using Finance.Domain;
 using Shouldly;
 using Xunit;
@@ -16,7 +21,6 @@ public sealed class FinanceDomainTests
         var b = Guid.Parse("00000000-0000-0000-0000-000000000002");
         var c = Guid.Parse("00000000-0000-0000-0000-000000000003");
 
-        // 10.00 EUR / 3 = 3.34, 3.33, 3.33 -> exact sum 10.00
         var result = SplitCalculator.CalculateEqual(1000, [c, a, b]);
 
         result.IsSuccess.ShouldBeTrue();
@@ -33,8 +37,6 @@ public sealed class FinanceDomainTests
         var b = Guid.Parse("00000000-0000-0000-0000-000000000002");
         var c = Guid.Parse("00000000-0000-0000-0000-000000000003");
 
-        // 1.00 EUR split with weights 1 : 1 : 4 => 16.666, 16.666, 66.666 -> 17, 17, 66? No: floors 16+16+66=98, rem=2;
-        // All fractions are 2/3, tie-break by MemberId ascending -> a=17, b=17, c=66 (sum = 100)
         var result = SplitCalculator.CalculateByWeights(100, [new(a, 1), new(b, 1), new(c, 4)]);
 
         result.IsSuccess.ShouldBeTrue();
@@ -45,17 +47,26 @@ public sealed class FinanceDomainTests
     }
 
     [Fact]
+    public void SplitCalculatorExactShouldRejectMismatchedTotals()
+    {
+        var a = Guid.NewGuid();
+        var b = Guid.NewGuid();
+
+        var mismatch = SplitCalculator.CalculateExact(5000, [new(a, 20m), new(b, 25m)]);
+        mismatch.IsFailure.ShouldBeTrue();
+        mismatch.Error.Code.ShouldBe("EXPENSE_AMOUNT_MISMATCH");
+    }
+
+    [Fact]
     public void SharedPoolContributionsAndCommonExpensesShouldNeverCreatePersonalDebt()
     {
         var wsId = Guid.NewGuid();
         var ana = Guid.NewGuid();
         var luis = Guid.NewGuid();
 
-        // Month 1: Ana puts 1000 EUR (50% of 2000), Luis puts 1500 EUR (50% of 3000) into SHARED_POOL
         var contribAna = Settlement.Create(wsId, FinanceAccounts.ForMember(ana), FinanceAccounts.SharedPool, 100_000, "EUR", "50% nómina Ana", Now, ana, null, Now).Value;
         var contribLuis = Settlement.Create(wsId, FinanceAccounts.ForMember(luis), FinanceAccounts.SharedPool, 150_000, "EUR", "50% nómina Luis", Now, luis, null, Now).Value;
 
-        // Paid 85.00 EUR supermarket from SHARED_POOL
         var grocery = Expense.Create(
             wsId,
             "Súper común",
@@ -81,6 +92,40 @@ public sealed class FinanceDomainTests
     }
 
     [Fact]
+    public void PersonalExpensePaidWithSharedPoolCardShouldCreatePoolRepaymentDebtAndClearOnRepayment()
+    {
+        var wsId = Guid.NewGuid();
+        var ana = Guid.NewGuid();
+
+        var contrib = Settlement.Create(wsId, FinanceAccounts.ForMember(ana), FinanceAccounts.SharedPool, 50_000, "EUR", "Aporte", Now, ana, null, Now).Value;
+        var personalWithPoolCard = Expense.Create(
+            wsId,
+            "Zapatillas Ana (tarjeta común)",
+            "Personal",
+            "EUR",
+            Now,
+            ana,
+            [(FinanceAccounts.SharedPool, 6_000)],
+            [("Solo Ana", 6_000, LineSplitMode.Exact, [new SplitShare(ana, 6_000)])],
+            null,
+            null,
+            Now).Value;
+
+        var beforeRepay = DebtSimplifier.ComputeWorkspaceBalances([personalWithPoolCard], [contrib]);
+        beforeRepay.SharedPoolBalanceCents.ShouldBe(44_000);
+        beforeRepay.SuggestedTransfers.Count.ShouldBe(1);
+        beforeRepay.SuggestedTransfers[0].FromAccount.ShouldBe(FinanceAccounts.ForMember(ana));
+        beforeRepay.SuggestedTransfers[0].ToAccount.ShouldBe(FinanceAccounts.SharedPool);
+        beforeRepay.SuggestedTransfers[0].AmountCents.ShouldBe(6_000);
+
+        var repay = Settlement.Create(wsId, FinanceAccounts.ForMember(ana), FinanceAccounts.SharedPool, 6_000, "EUR", "Reposición", Now.AddHours(1), ana, null, Now.AddHours(1)).Value;
+        var afterRepay = DebtSimplifier.ComputeWorkspaceBalances([personalWithPoolCard], [contrib, repay]);
+        afterRepay.SharedPoolBalanceCents.ShouldBe(50_000);
+        afterRepay.PoolContributionsByMemberCents[ana].ShouldBe(50_000);
+        afterRepay.SuggestedTransfers.ShouldBeEmpty();
+    }
+
+    [Fact]
     public void DebtSimplifierShouldComputeMinimumTransfersForMixedTicketAndZeroSum()
     {
         var wsId = Guid.NewGuid();
@@ -88,10 +133,6 @@ public sealed class FinanceDomainTests
         var luis = Guid.NewGuid();
         var carlos = Guid.NewGuid();
 
-        // Mixed ticket 95 EUR paid by Ana:
-        // - 60 EUR common (20 each)
-        // - 20 EUR only Luis
-        // - 15 EUR split between Luis and Carlos (7.50 each)
         var line1 = SplitCalculator.CalculateEqual(6000, [ana, luis, carlos]).Value;
         var line2 = SplitCalculator.CalculateExact(2000, [new(luis, 20m)]).Value;
         var line3 = SplitCalculator.CalculateEqual(1500, [luis, carlos]).Value;
@@ -115,9 +156,6 @@ public sealed class FinanceDomainTests
 
         var snapshot = DebtSimplifier.ComputeWorkspaceBalances([expense], []);
 
-        // Ana paid 95, consumed 20 -> +75.00
-        // Luis consumed 20 + 20 + 7.50 -> -47.50
-        // Carlos consumed 20 + 7.50 -> -27.50
         snapshot.MemberNetBalancesCents.Values.Sum().ShouldBe(0);
         snapshot.MemberNetBalancesCents[ana].ShouldBe(7500);
         snapshot.MemberNetBalancesCents[luis].ShouldBe(-4750);
@@ -126,7 +164,28 @@ public sealed class FinanceDomainTests
     }
 
     [Fact]
-    public void VoidingExpenseShouldExcludeItFromBalancesAndBlockDoubleVoid()
+    public void DebtSimplifierShouldSimplifyCircularDebtsAcrossFourMembersToMinimumTransfers()
+    {
+        var a = Guid.Parse("00000000-0000-0000-0000-000000000001");
+        var b = Guid.Parse("00000000-0000-0000-0000-000000000002");
+        var c = Guid.Parse("00000000-0000-0000-0000-000000000003");
+        var d = Guid.Parse("00000000-0000-0000-0000-000000000004");
+
+        var balances = new Dictionary<Guid, long>
+        {
+            [a] = 5000,
+            [b] = 1000,
+            [c] = -3000,
+            [d] = -3000,
+        };
+
+        var transfers = DebtSimplifier.Simplify(balances);
+        transfers.Count.ShouldBe(3);
+        transfers.Sum(t => t.AmountCents).ShouldBe(6000);
+    }
+
+    [Fact]
+    public void VoidingExpenseAndSettlementShouldExcludeThemFromBalancesAndBlockDoubleVoid()
     {
         var wsId = Guid.NewGuid();
         var ana = Guid.NewGuid();
@@ -150,17 +209,140 @@ public sealed class FinanceDomainTests
         secondVoid.IsFailure.ShouldBeTrue();
         secondVoid.Error.Code.ShouldBe("ENTRY_ALREADY_VOIDED");
 
-        var snapshot = DebtSimplifier.ComputeWorkspaceBalances([expense], []);
+        var settlement = Settlement.Create(wsId, FinanceAccounts.ForMember(luis), FinanceAccounts.ForMember(ana), 2000, "EUR", null, Now, luis, null, Now).Value;
+        settlement.Void("Duplicado", ana, null, Now.AddMinutes(7)).IsSuccess.ShouldBeTrue();
+        settlement.Void("De nuevo", ana, null, Now.AddMinutes(8)).Error.Code.ShouldBe("ENTRY_ALREADY_VOIDED");
+
+        var snapshot = DebtSimplifier.ComputeWorkspaceBalances([expense], [settlement]);
         snapshot.MemberNetBalancesCents.ShouldBeEmpty();
     }
 
     [Fact]
-    public void WorkspaceConfigShouldForbidCurrencyChangeWhenLedgerHasEntries()
+    public void SettlementShouldForbidSelfTransferAndWorkspaceConfigShouldForbidCurrencyChangeWithEntries()
     {
-        var config = new FinanceWorkspaceConfig(Guid.NewGuid(), "Piso", "EUR", true, Now);
+        var wsId = Guid.NewGuid();
+        var ana = Guid.NewGuid();
 
+        var selfTransfer = Settlement.Create(wsId, FinanceAccounts.ForMember(ana), FinanceAccounts.ForMember(ana), 1000, "EUR", null, Now, ana, null, Now);
+        selfTransfer.IsFailure.ShouldBeTrue();
+        selfTransfer.Error.Code.ShouldBe("SELF_SETTLEMENT_NOT_ALLOWED");
+
+        var config = new FinanceWorkspaceConfig(wsId, "Piso", "EUR", true, Now);
         var forbidden = config.Configure("USD", DefaultSplitRuleType.Equal, null, hasLedgerEntries: true, Now);
         forbidden.IsFailure.ShouldBeTrue();
         forbidden.Error.Code.ShouldBe("CURRENCY_CHANGE_FORBIDDEN");
+    }
+
+    [Fact]
+    public void RecurringRuleShouldAdvanceWeeklyMonthlyYearlyAndTrackReferencedMembers()
+    {
+        var wsId = Guid.NewGuid();
+        var ana = Guid.NewGuid();
+        var luis = Guid.NewGuid();
+
+        var monthly = new RecurringExpenseRule(wsId, "Alquiler", "Hogar", RecurrenceFrequency.Monthly, 1, new DateOnly(2026, 12, 1), "{}", $"{ana},{luis}", ana, Now);
+        monthly.ReferencesMember(luis).ShouldBeTrue();
+        monthly.AdvanceAfterOccurrence(new DateOnly(2026, 12, 1), Now);
+        monthly.NextRunDate.ShouldBe(new DateOnly(2027, 1, 1));
+
+        var weekly = new RecurringExpenseRule(wsId, "Limpieza", "Hogar", RecurrenceFrequency.Weekly, 2, new DateOnly(2026, 12, 1), "{}", $"{ana}", ana, Now);
+        weekly.AdvanceAfterOccurrence(new DateOnly(2026, 12, 1), Now);
+        weekly.NextRunDate.ShouldBe(new DateOnly(2026, 12, 15));
+
+        var yearly = new RecurringExpenseRule(wsId, "Seguro", "Hogar", RecurrenceFrequency.Yearly, 1, new DateOnly(2026, 12, 1), "{}", $"{ana}", ana, Now);
+        yearly.AdvanceAfterOccurrence(new DateOnly(2026, 12, 1), Now);
+        yearly.NextRunDate.ShouldBe(new DateOnly(2027, 12, 1));
+    }
+
+    [Fact]
+    public async Task ShoppingTripCompletedConsumerShouldCreateExpenseIdempotentlyBySourceRef()
+    {
+        var wsId = Guid.NewGuid();
+        var ana = Guid.NewGuid();
+        var luis = Guid.NewGuid();
+        var tripId = Guid.NewGuid();
+
+        var repo = new InMemoryFinanceRepository(wsId, ana, luis);
+        var outbox = new FakeOutboxWriter();
+        var consumer = new ShoppingTripCompletedConsumer(repo, new FixedClock(Now), outbox);
+
+        var evt = new ShoppingTripCompletedIntegrationEvent(
+            Guid.NewGuid(),
+            Now,
+            wsId,
+            tripId,
+            "Compra Mercadona",
+            FinanceAccounts.ForMember(ana),
+            48.20m,
+            [new ShoppingTripLineSnapshot("Despensa común", 48.20m, "EQUAL", [ana, luis])]);
+
+        await consumer.HandleAsync(evt);
+        await consumer.HandleAsync(evt); // Duplicate sourceRef must not duplicate expense
+
+        repo.Expenses.Count.ShouldBe(1);
+        repo.Expenses[0].TotalCents.ShouldBe(4820);
+        repo.Expenses[0].SourceRef.ShouldBe($"shopping:{tripId:D}");
+        outbox.Events.Count.ShouldBe(1);
+    }
+
+    private sealed class FixedClock(DateTimeOffset now) : IClock
+    {
+        public DateTimeOffset UtcNow => now;
+    }
+
+    private sealed class FakeOutboxWriter : IOutboxWriter
+    {
+        public List<IIntegrationEvent> Events { get; } = [];
+        public void Enqueue(IIntegrationEvent integrationEvent) => Events.Add(integrationEvent);
+    }
+
+    private sealed class InMemoryFinanceRepository : IFinanceRepository
+    {
+        private readonly FinanceWorkspaceConfig _config;
+        private readonly List<WorkspaceMemberProjection> _members;
+        public List<Expense> Expenses { get; } = [];
+
+        public InMemoryFinanceRepository(Guid wsId, Guid ana, Guid luis)
+        {
+            _config = new FinanceWorkspaceConfig(wsId, "Casa", "EUR", true, Now);
+            _members =
+            [
+                new WorkspaceMemberProjection(ana, wsId, "Ana", "ADMIN", "LINKED", "user-ana"),
+                new WorkspaceMemberProjection(luis, wsId, "Luis", "MEMBER", "MANAGED", null),
+            ];
+        }
+
+        public Task<FinanceWorkspaceConfig?> GetWorkspaceConfigAsync(Guid workspaceId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<FinanceWorkspaceConfig?>(_config);
+        public void AddWorkspaceConfig(FinanceWorkspaceConfig config) { }
+        public Task<IReadOnlyList<WorkspaceMemberProjection>> GetMembersAsync(Guid workspaceId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<WorkspaceMemberProjection>>(_members);
+        public Task<WorkspaceMemberProjection?> GetMemberByIdAsync(Guid workspaceId, Guid memberId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(_members.FirstOrDefault(m => m.Id == memberId));
+        public Task<WorkspaceMemberProjection?> GetMemberByUserIdAsync(Guid workspaceId, string userId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(_members.FirstOrDefault(m => m.UserId == userId));
+        public void AddMemberProjection(WorkspaceMemberProjection member) => _members.Add(member);
+        public void RemoveMemberProjection(WorkspaceMemberProjection member) => _members.Remove(member);
+        public Task<bool> HasLedgerEntriesAsync(Guid workspaceId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(Expenses.Count > 0);
+        public Task<IReadOnlyList<Expense>> GetExpensesAsync(Guid workspaceId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<Expense>>(Expenses);
+        public Task<Expense?> GetExpenseByIdAsync(Guid workspaceId, Guid expenseId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(Expenses.FirstOrDefault(e => e.Id == expenseId));
+        public Task<bool> ExistsExpenseBySourceRefAsync(Guid workspaceId, string sourceRef, CancellationToken cancellationToken = default) =>
+            Task.FromResult(Expenses.Any(e => e.SourceRef == sourceRef));
+        public void AddExpense(Expense expense) => Expenses.Add(expense);
+        public Task<IReadOnlyList<Settlement>> GetSettlementsAsync(Guid workspaceId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<Settlement>>([]);
+        public Task<Settlement?> GetSettlementByIdAsync(Guid workspaceId, Guid settlementId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<Settlement?>(null);
+        public void AddSettlement(Settlement settlement) { }
+        public Task<IReadOnlyList<RecurringExpenseRule>> GetRecurringRulesAsync(Guid workspaceId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<RecurringExpenseRule>>([]);
+        public Task<RecurringExpenseRule?> GetRecurringRuleByIdAsync(Guid workspaceId, Guid ruleId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<RecurringExpenseRule?>(null);
+        public Task<IReadOnlyList<RecurringExpenseRule>> GetDueRecurringRulesAsync(DateOnly today, Guid? workspaceId = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<RecurringExpenseRule>>([]);
+        public void AddRecurringRule(RecurringExpenseRule rule) { }
     }
 }

@@ -6,8 +6,8 @@ using Microsoft.Extensions.Logging;
 namespace BuildingBlocks.Application.Behaviors;
 
 public sealed class IdempotencyBehavior<TRequest, TResponse>(
-    IIdempotencyStore? idempotencyStore,
-    ILogger<IdempotencyBehavior<TRequest, TResponse>> logger)
+    ILogger<IdempotencyBehavior<TRequest, TResponse>> logger,
+    IIdempotencyStore? idempotencyStore = null)
     : IPipelineBehavior<TRequest, TResponse>
     where TRequest : IRequest<TResponse>
 {

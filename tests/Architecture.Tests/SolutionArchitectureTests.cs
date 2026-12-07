@@ -108,6 +108,28 @@ public sealed class SolutionArchitectureTests
         result.IsSuccessful.ShouldBeTrue(FormatFailingTypes(result));
     }
 
+    [Fact]
+    public void ApplicationHandlersShouldResideInFeaturesNamespace()
+    {
+        var assemblies = new[]
+        {
+            typeof(Core.Application.Features.CreateWorkspace.CreateWorkspaceCommand).Assembly,
+            typeof(Finance.Application.Features.RecordExpense.RecordExpenseCommand).Assembly,
+        };
+
+        foreach (var asm in assemblies)
+        {
+            var result = Types.InAssembly(asm)
+                .That()
+                .ImplementInterface(typeof(BuildingBlocks.Application.Abstractions.IRequestHandler<,>))
+                .Should()
+                .ResideInNamespaceContaining(".Features.")
+                .GetResult();
+
+            result.IsSuccessful.ShouldBeTrue(FormatFailingTypes(result));
+        }
+    }
+
     internal static void AssertModuleLayerIsolation(
         Assembly domainAssembly,
         Assembly applicationAssembly,

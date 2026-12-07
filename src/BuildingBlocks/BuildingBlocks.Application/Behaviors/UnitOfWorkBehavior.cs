@@ -3,7 +3,7 @@ using BuildingBlocks.Application.Abstractions;
 namespace BuildingBlocks.Application.Behaviors;
 
 public sealed class UnitOfWorkBehavior<TRequest, TResponse>(
-    IUnitOfWork? unitOfWork)
+    IUnitOfWork? unitOfWork = null)
     : IPipelineBehavior<TRequest, TResponse>
     where TRequest : IRequest<TResponse>
 {

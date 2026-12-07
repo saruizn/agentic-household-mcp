@@ -3,8 +3,10 @@ using System.Security.Claims;
 using System.Text;
 using BuildingBlocks.Application;
 using BuildingBlocks.Application.Abstractions;
+using BuildingBlocks.Contracts;
 using BuildingBlocks.Domain;
 using BuildingBlocks.Infrastructure.Auth;
+using BuildingBlocks.Infrastructure.Persistence;
 using BuildingBlocks.Mcp;
 using FluentValidation;
 using Microsoft.Extensions.DependencyInjection;
@@ -20,10 +22,12 @@ namespace BuildingBlocks.UnitTests;
 [Trait("Category", "Unit")]
 public sealed class MediatorAndContractsTests
 {
-    private sealed record SampleCommand(Guid IdempotencyKey, Guid? WorkspaceId, string Name)
+    private sealed record SampleCommand(Guid IdempotencyKey, Guid? WorkspaceId, string Name, bool ShouldFail = false)
         : ICommand<Result<SampleResponse>>, IIdempotentCommand;
 
     private sealed record SampleResponse(string Echo, int ExecutionCount);
+
+    private sealed record SampleQuery(string Input) : IQuery<Result<string>>;
 
     private sealed class SampleCommandValidator : AbstractValidator<SampleCommand>
     {
@@ -38,9 +42,21 @@ public sealed class MediatorAndContractsTests
     {
         public Task<Result<SampleResponse>> HandleAsync(SampleCommand request, CancellationToken cancellationToken = default)
         {
+            if (request.ShouldFail)
+            {
+                return Task.FromResult(DomainResult.Failure<SampleResponse>(
+                    DomainError.Conflict("SAMPLE_CONFLICT", "Fallo deliberado de dominio.")));
+            }
+
             var count = counter.Increment();
             return Task.FromResult(DomainResult.Success(new SampleResponse(request.Name.ToUpperInvariant(), count)));
         }
+    }
+
+    private sealed class SampleQueryHandler : IRequestHandler<SampleQuery, Result<string>>
+    {
+        public Task<Result<string>> HandleAsync(SampleQuery request, CancellationToken cancellationToken = default) =>
+            Task.FromResult(DomainResult.Success(request.Input.Trim()));
     }
 
     private sealed class ExecutionCounter
@@ -61,6 +77,7 @@ public sealed class MediatorAndContractsTests
     private sealed class InMemoryIdempotencyStore : IIdempotencyStore
     {
         private readonly Dictionary<(Guid, string), string> _store = [];
+        public int SaveCount { get; private set; }
 
         public Task<string?> TryGetResponseJsonAsync(
             Guid idempotencyKey,
@@ -76,6 +93,7 @@ public sealed class MediatorAndContractsTests
             string responseJson,
             CancellationToken cancellationToken = default)
         {
+            SaveCount++;
             _store[(idempotencyKey, requestName)] = responseJson;
             return Task.CompletedTask;
         }
@@ -132,6 +150,56 @@ public sealed class MediatorAndContractsTests
     }
 
     [Fact]
+    public async Task MediatorShouldRejectEmptyIdempotencyKeyAndNotCacheFailedDomainResults()
+    {
+        var services = new ServiceCollection();
+        var store = new InMemoryIdempotencyStore();
+        var uow = new FakeUnitOfWork();
+
+        services.AddLogging();
+        services.AddSingleton(new ExecutionCounter());
+        services.AddSingleton<ICurrentUser>(new FakeCurrentUser());
+        services.AddSingleton<IIdempotencyStore>(store);
+        services.AddSingleton<IUnitOfWork>(uow);
+        services.AddBuildingBlocksApplication(typeof(MediatorAndContractsTests).Assembly);
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+
+        var emptyKeyResult = await sender.SendAsync(new SampleCommand(Guid.Empty, Guid.NewGuid(), "hogar"));
+        emptyKeyResult.IsFailure.ShouldBeTrue();
+        emptyKeyResult.Error.Code.ShouldBe("VALIDATION_ERROR");
+        uow.TransactionCount.ShouldBe(0);
+
+        var failedResult = await sender.SendAsync(new SampleCommand(Guid.NewGuid(), Guid.NewGuid(), "hogar", ShouldFail: true));
+        failedResult.IsFailure.ShouldBeTrue();
+        failedResult.Error.Code.ShouldBe("SAMPLE_CONFLICT");
+        store.SaveCount.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task MediatorShouldBypassUnitOfWorkForQueries()
+    {
+        var services = new ServiceCollection();
+        var uow = new FakeUnitOfWork();
+
+        services.AddLogging();
+        services.AddSingleton<ICurrentUser>(new FakeCurrentUser());
+        services.AddSingleton<IUnitOfWork>(uow);
+        services.AddBuildingBlocksApplication(typeof(MediatorAndContractsTests).Assembly);
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+
+        var result = await sender.SendAsync(new SampleQuery("  hola  "));
+        result.IsSuccess.ShouldBeTrue();
+        result.Value.ShouldBe("hola");
+        uow.TransactionCount.ShouldBe(0);
+    }
+
+    [Fact]
     public async Task MediatorValidationBehaviorShouldReturnFormattedValidationError()
     {
         var services = new ServiceCollection();
@@ -184,7 +252,15 @@ public sealed class MediatorAndContractsTests
     }
 
     [Fact]
-    public void DevJwtTokenGeneratorShouldGenerateValidJwtWithSubClaim()
+    public void IntegrationEventRoutingShouldConvertEventNamesToDotDelimitedRoutingKeys()
+    {
+        IntegrationEventRouting.ToRoutingKey<WorkspaceCreatedIntegrationEvent>().ShouldBe("workspace.created");
+        IntegrationEventRouting.ToRoutingKey<MemberArchivedIntegrationEvent>().ShouldBe("member.archived");
+        IntegrationEventRouting.ToRoutingKey<ShoppingTripCompletedIntegrationEvent>().ShouldBe("shopping.trip.completed");
+    }
+
+    [Fact]
+    public void DevJwtTokenGeneratorShouldGenerateValidJwtWithSubClaimAndRejectWrongKey()
     {
         var options = new JwtAuthOptions();
         var token = DevJwtTokenGenerator.GenerateToken("user-ana", "ana@example.com", "Ana", options);
@@ -203,5 +279,17 @@ public sealed class MediatorAndContractsTests
 
         principal.FindFirstValue(JwtRegisteredClaimNames.Sub).ShouldBe("user-ana");
         principal.FindFirstValue(JwtRegisteredClaimNames.Email).ShouldBe("ana@example.com");
+
+        Should.Throw<SecurityTokenInvalidSignatureException>(() =>
+            handler.ValidateToken(token, new TokenValidationParameters
+            {
+                ValidateIssuer = true,
+                ValidIssuer = options.Issuer,
+                ValidateAudience = true,
+                ValidAudience = options.Audience,
+                ValidateIssuerSigningKey = true,
+                IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes("wrong-signing-key-that-must-fail-validation-32bytes!")),
+                ValidateLifetime = true,
+            }, out _));
     }
 }
