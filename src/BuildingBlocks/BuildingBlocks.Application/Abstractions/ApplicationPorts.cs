@@ -24,12 +24,14 @@ public interface IIdempotencyStore
     Task<string?> TryGetResponseJsonAsync(
         Guid idempotencyKey,
         string requestName,
+        string actorUserId,
         Guid? workspaceId,
         CancellationToken cancellationToken = default);
 
     Task SaveResponseJsonAsync(
         Guid idempotencyKey,
         string requestName,
+        string actorUserId,
         Guid? workspaceId,
         string responseJson,
         CancellationToken cancellationToken = default);

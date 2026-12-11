@@ -7,7 +7,8 @@ namespace BuildingBlocks.Application.Behaviors;
 
 public sealed class IdempotencyBehavior<TRequest, TResponse>(
     ILogger<IdempotencyBehavior<TRequest, TResponse>> logger,
-    IIdempotencyStore? idempotencyStore = null)
+    IIdempotencyStore? idempotencyStore = null,
+    ICurrentUser? currentUser = null)
     : IPipelineBehavior<TRequest, TResponse>
     where TRequest : IRequest<TResponse>
 {
@@ -39,9 +40,14 @@ public sealed class IdempotencyBehavior<TRequest, TResponse>(
         }
 
         var requestName = typeof(TRequest).Name;
+        var actorUserId = currentUser?.IsAuthenticated == true && !string.IsNullOrWhiteSpace(currentUser.UserId)
+            ? currentUser.UserId
+            : "anonymous";
+
         var cachedJson = await idempotencyStore.TryGetResponseJsonAsync(
             idempotent.IdempotencyKey,
             requestName,
+            actorUserId,
             idempotent.WorkspaceId,
             cancellationToken);
 
@@ -59,6 +65,7 @@ public sealed class IdempotencyBehavior<TRequest, TResponse>(
             await idempotencyStore.SaveResponseJsonAsync(
                 idempotent.IdempotencyKey,
                 requestName,
+                actorUserId,
                 idempotent.WorkspaceId,
                 payloadJson,
                 cancellationToken);

@@ -59,13 +59,14 @@ public sealed class EfIdempotencyStore<TDbContext>(TDbContext dbContext, IClock 
     public async Task<string?> TryGetResponseJsonAsync(
         Guid idempotencyKey,
         string requestName,
+        string actorUserId,
         Guid? workspaceId,
         CancellationToken cancellationToken = default)
     {
         var record = await dbContext.IdempotencyRecords
             .AsNoTracking()
             .FirstOrDefaultAsync(
-                x => x.IdempotencyKey == idempotencyKey && x.RequestName == requestName,
+                x => x.ActorUserId == actorUserId && x.IdempotencyKey == idempotencyKey && x.RequestName == requestName,
                 cancellationToken);
 
         return record?.ResponseJson;
@@ -74,6 +75,7 @@ public sealed class EfIdempotencyStore<TDbContext>(TDbContext dbContext, IClock 
     public async Task SaveResponseJsonAsync(
         Guid idempotencyKey,
         string requestName,
+        string actorUserId,
         Guid? workspaceId,
         string responseJson,
         CancellationToken cancellationToken = default)
@@ -81,7 +83,7 @@ public sealed class EfIdempotencyStore<TDbContext>(TDbContext dbContext, IClock 
         var exists = await dbContext.IdempotencyRecords
             .AsNoTracking()
             .AnyAsync(
-                x => x.IdempotencyKey == idempotencyKey && x.RequestName == requestName,
+                x => x.ActorUserId == actorUserId && x.IdempotencyKey == idempotencyKey && x.RequestName == requestName,
                 cancellationToken);
 
         if (exists)
@@ -94,6 +96,7 @@ public sealed class EfIdempotencyStore<TDbContext>(TDbContext dbContext, IClock 
             Id = Guid.NewGuid(),
             IdempotencyKey = idempotencyKey,
             RequestName = requestName,
+            ActorUserId = actorUserId,
             WorkspaceId = workspaceId,
             ResponseJson = responseJson,
             CreatedAtUtc = clock.UtcNow,
