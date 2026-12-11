@@ -95,16 +95,18 @@ This repository is monitored and evaluated by the companion repo-agnostic contro
 
 ---
 
-## Testing Strategy
+## Testing Strategy & Living Regression Ledger
 
-Strict compilation (`TreatWarningsAsErrors=true`, `Nullable=enable`, `AnalysisLevel=latest-recommended`) backed by a 4-tier test pyramid:
+Strict compilation (`TreatWarningsAsErrors=true`, `Nullable=enable`, `AnalysisLevel=latest-recommended`) backed by a **49-test** 4-tier automated pyramid on `main` (continuously grown from live LLM evaluations — see the **[Testing & Agentic Evaluation Ledger](docs/testing-evolution.md)**):
 
-| Tier | Filter | Stack | Coverage |
-|---|---|---|---|
-| **1. Unit** | `Category=Unit` | xUnit + Shouldly | Domain invariants, *largest remainder* rounding, state machines, validators, mediator behaviors. |
-| **2. Architecture** | `Category=Architecture` | `NetArchTest` | Zero infra deps in `*.Domain`, zero EF Core in `*.Application`, zero cross-module references. |
-| **3. Integration** | `Category=Integration` | `Testcontainers` + `WebApplicationFactory` | Real PostgreSQL migrations, `Outbox → RabbitMQ → Inbox` delivery, idempotency replay. |
-| **4. End-to-End MCP** | `Category=E2E` | Multi-host + `McpClient` + JWT | Full `Gateway /mcp` contract across all 14 Core & Finance use cases + negative/RBAC paths. |
+| Tier | Filter | Tests on `main` | Stack | Coverage |
+|---|---|---:|---|---|
+| **1. Unit** | `Category=Unit` | **28** *(+10 in PR #2)* | xUnit + Shouldly | Domain invariants, *largest remainder* rounding, state machines, validators, actor-scoped idempotency, mediator behaviors. |
+| **2. Architecture** | `Category=Architecture` | **7** | `NetArchTest` | Zero infra deps in `*.Domain`, zero EF Core in `*.Application`, zero cross-module references. |
+| **3. Integration** | `Category=Integration` | **6** | `Testcontainers` + `WebApplicationFactory` | Real PostgreSQL migrations, `Outbox → RabbitMQ → Inbox` delivery, idempotency replay. |
+| **4. End-to-End MCP** | `Category=E2E` | **8** | Multi-host + `McpClient` + JWT | Full `Gateway /mcp` contract across all 14 Core & Finance use cases + negative/RBAC paths. |
+
+> **Why live LLM evals matter:** During our first clean multi-actor run with `google/gemini-4-hydrogen`, the simulator exposed a **real cross-tenant `idempotencyKey` collision bug** (LLMs reuse predictable UUIDs across users) and a **`SHARED_POOL` tool-UX ambiguity** — both fixed and permanently locked down as deterministic regression tests. Full latency telemetry (`13–150 ms` warm MCP vs. `97.1%` LLM inference) and test-growth history are tracked in [docs/testing-evolution.md](docs/testing-evolution.md).
 
 ```bash
 # Strict build (zero warnings allowed)
@@ -141,6 +143,7 @@ dotnet run --project src/AppHost
 
 ## Architecture Documentation
 - [Functional Specification & Living Architecture](docs/project-spec.md)
+- [Testing & Agentic Evaluation Ledger](docs/testing-evolution.md) — *automated test growth & live LLM telemetry log*
 - [AI Agent Operational Guide (`AGENTS.md`)](AGENTS.md)
 - **Architecture Decision Records (ADRs):**
   - [ADR-0001: Single YARP Gateway & Federated `/mcp` Facade](docs/architecture/adr/0001-gateway-yarp-mcp-facade.md)
