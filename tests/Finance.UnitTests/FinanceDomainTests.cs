@@ -3,6 +3,7 @@ using BuildingBlocks.Contracts;
 using BuildingBlocks.Domain;
 using Finance.Application.Abstractions;
 using Finance.Application.Features.ConsumeExternalEvents;
+using Finance.Application.Features.RecordExpense;
 using Finance.Domain;
 using Shouldly;
 using Xunit;
@@ -285,6 +286,58 @@ public sealed class FinanceDomainTests
         outbox.Events.Count.ShouldBe(1);
     }
 
+    [Fact]
+    public async Task RecordExpenseHandlerShouldWarnWhenSharedPoolPaysNonPoolLinesAndNotWarnForSharedPoolLines()
+    {
+        var wsId = Guid.NewGuid();
+        var ana = Guid.NewGuid();
+        var luis = Guid.NewGuid();
+
+        var repo = new InMemoryFinanceRepository(wsId, ana, luis);
+        repo.Settlements.Add(Settlement.Create(
+            wsId,
+            FinanceAccounts.ForMember(ana),
+            FinanceAccounts.SharedPool,
+            250_000,
+            "EUR",
+            "Aportación inicial",
+            Now.AddMinutes(-5),
+            ana,
+            null,
+            Now.AddMinutes(-5)).Value);
+
+        var handler = new RecordExpenseHandler(repo, new FakeCurrentUser("user-ana"), new FixedClock(Now), new FakeOutboxWriter());
+
+        var poolCovered = await handler.HandleAsync(new RecordExpenseCommand(
+            Guid.NewGuid(),
+            wsId,
+            "Alquiler cubierto por bote",
+            [new ExpensePayerInput(FinanceAccounts.SharedPool, 800m)],
+            [new ExpenseLineInput("Alquiler", 800m, "SHARED_POOL")]));
+
+        poolCovered.IsSuccess.ShouldBeTrue();
+        poolCovered.Value.SharedPoolBalance.ShouldBe(1700m);
+        poolCovered.Value.Warnings.ShouldBeEmpty();
+
+        var poolReimbursable = await handler.HandleAsync(new RecordExpenseCommand(
+            Guid.NewGuid(),
+            wsId,
+            "Adelanto personal desde bote",
+            [new ExpensePayerInput(FinanceAccounts.SharedPool, 100m)],
+            [new ExpenseLineInput("Adelanto", 100m, "EQUAL", [new ExpenseLineParticipantInput(ana), new ExpenseLineParticipantInput(luis)])]));
+
+        poolReimbursable.IsSuccess.ShouldBeTrue();
+        poolReimbursable.Value.Warnings.ShouldContain(w => w.Contains("void_or_correct_entry", StringComparison.Ordinal) && w.Contains("SHARED_POOL", StringComparison.Ordinal));
+    }
+
+    private sealed class FakeCurrentUser(string userId) : ICurrentUser
+    {
+        public bool IsAuthenticated => true;
+        public string UserId => userId;
+        public string? Email => $"{userId}@example.com";
+        public string? DisplayName => userId;
+    }
+
     private sealed class FixedClock(DateTimeOffset now) : IClock
     {
         public DateTimeOffset UtcNow => now;
@@ -301,6 +354,7 @@ public sealed class FinanceDomainTests
         private readonly FinanceWorkspaceConfig _config;
         private readonly List<WorkspaceMemberProjection> _members;
         public List<Expense> Expenses { get; } = [];
+        public List<Settlement> Settlements { get; } = [];
 
         public InMemoryFinanceRepository(Guid wsId, Guid ana, Guid luis)
         {
@@ -333,10 +387,10 @@ public sealed class FinanceDomainTests
             Task.FromResult(Expenses.Any(e => e.SourceRef == sourceRef));
         public void AddExpense(Expense expense) => Expenses.Add(expense);
         public Task<IReadOnlyList<Settlement>> GetSettlementsAsync(Guid workspaceId, CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyList<Settlement>>([]);
+            Task.FromResult<IReadOnlyList<Settlement>>(Settlements);
         public Task<Settlement?> GetSettlementByIdAsync(Guid workspaceId, Guid settlementId, CancellationToken cancellationToken = default) =>
-            Task.FromResult<Settlement?>(null);
-        public void AddSettlement(Settlement settlement) { }
+            Task.FromResult(Settlements.FirstOrDefault(s => s.Id == settlementId));
+        public void AddSettlement(Settlement settlement) => Settlements.Add(settlement);
         public Task<IReadOnlyList<RecurringExpenseRule>> GetRecurringRulesAsync(Guid workspaceId, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<RecurringExpenseRule>>([]);
         public Task<RecurringExpenseRule?> GetRecurringRuleByIdAsync(Guid workspaceId, Guid ruleId, CancellationToken cancellationToken = default) =>

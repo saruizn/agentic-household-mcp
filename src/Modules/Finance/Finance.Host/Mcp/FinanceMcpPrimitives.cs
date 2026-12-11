@@ -79,13 +79,13 @@ public sealed class FinanceMcpTools(ISender sender)
     }
 
     [McpServerTool(Name = "record_expense")]
-    [Description("Registra un gasto (simple, multipagador, pagado desde SHARED_POOL o ticket mixto por líneas) con aritmética exacta y redondeo determinista.")]
+    [Description("Registra un gasto (simple, multipagador, pagado desde SHARED_POOL o ticket mixto por líneas) con aritmética exacta y redondeo determinista. Regla de cuenta común: si el gasto lo cubre el bote común (SHARED_POOL) sin generar deudas personales, usa splitMode='SHARED_POOL' en la línea (sin participants); usa EQUAL/WEIGHTS/EXACT con pagador SHARED_POOL únicamente cuando los miembros deban reembolsar el importe al bote.")]
     public async Task<CallToolResult> RecordExpenseAsync(
         [Description("UUID v4 único para garantizar idempotencia.")] Guid idempotencyKey,
         [Description("UUID del espacio.")] Guid workspaceId,
         [Description("Título descriptivo del gasto (ej. 'Compra súper', 'Cena viernes').")] string title,
         [Description("Lista de 1..N pagadores ({account: memberId o 'SHARED_POOL', amount}).")] IReadOnlyCollection<ExpensePayerInput> payers,
-        [Description("Lista de 1..N líneas ({description, amount, splitMode: DEFAULT|EQUAL|WEIGHTS|EXACT|SHARED_POOL, participants}).")] IReadOnlyCollection<ExpenseLineInput> lines,
+        [Description("Lista de 1..N líneas ({description, amount, splitMode: DEFAULT|EQUAL|WEIGHTS|EXACT|SHARED_POOL, participants}). Usa splitMode='SHARED_POOL' para gastos cubiertos por la cuenta común sin deuda personal; usa EQUAL/WEIGHTS/EXACT cuando los miembros deban repartirse o reembolsar la línea.")] IReadOnlyCollection<ExpenseLineInput> lines,
         [Description("Categoría opcional (ej. 'Alimentación', 'Hogar').")] string? category = null,
         [Description("Fecha/hora UTC del gasto (por defecto ahora).")] DateTimeOffset? occurredAtUtc = null,
         [Description("Referencia externa opcional (ej. 'shopping:<id>').")] string? sourceRef = null,
@@ -191,7 +191,7 @@ public sealed class FinanceMcpTools(ISender sender)
         [Description("Intervalo numérico (por defecto 1).")] int? interval = null,
         [Description("Próxima fecha de ejecución (YYYY-MM-DD).")] DateOnly? nextRunDate = null,
         [Description("Pagadores plantilla del gasto recurrente.")] IReadOnlyCollection<ExpensePayerInput>? payers = null,
-        [Description("Líneas plantilla del gasto recurrente.")] IReadOnlyCollection<ExpenseLineInput>? lines = null,
+        [Description("Líneas plantilla del gasto recurrente. Usa splitMode='SHARED_POOL' para gastos cubiertos por la cuenta común sin deuda personal.")] IReadOnlyCollection<ExpenseLineInput>? lines = null,
         [Description("Fecha de corte opcional para RUN_DUE (por defecto hoy UTC).")] DateOnly? asOfDate = null,
         CancellationToken cancellationToken = default)
     {
