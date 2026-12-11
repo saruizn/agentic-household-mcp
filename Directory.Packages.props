@@ -1,9 +1,13 @@
 <Project>
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Security transitive pins -->
+    <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
+
     <!-- .NET Aspire -->
     <PackageVersion Include="Aspire.Hosting.AppHost" Version="17.0.1" />
     <PackageVersion Include="Aspire.Hosting.Dotnet" Version="17.0.1" />
