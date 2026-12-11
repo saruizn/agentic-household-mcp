@@ -284,7 +284,9 @@ public sealed class RecordExpenseHandler(
 
         var existingExpenses = await repository.GetExpensesAsync(request.WorkspaceId, cancellationToken);
         var existingSettlements = await repository.GetSettlementsAsync(request.WorkspaceId, cancellationToken);
-        var allExpenses = existingExpenses.Append(expense).ToList();
+        var allExpenses = existingExpenses.Any(e => e.Id == expense.Id)
+            ? existingExpenses.ToList()
+            : existingExpenses.Append(expense).ToList();
         var balances = DebtSimplifier.ComputeWorkspaceBalances(allExpenses, existingSettlements);
 
         var membersById = access.Members.ToDictionary(m => m.Id);
@@ -293,6 +295,13 @@ public sealed class RecordExpenseHandler(
         {
             warnings.Add(
                 $"La cuenta común (SHARED_POOL) ha quedado en saldo negativo ({MoneyMath.Format(balances.SharedPoolBalanceCents, access.Config.Currency)}). Considera registrar una aportación con record_settlement.");
+        }
+
+        if (expense.Payers.All(p => FinanceAccounts.IsSharedPool(p.Account)) &&
+            expense.Lines.Any(l => l.SplitMode != LineSplitMode.SharedPool))
+        {
+            warnings.Add(
+                "Este gasto se pagó desde SHARED_POOL con líneas asignadas a miembros (splitMode distinto de SHARED_POOL), por lo que genera deuda de reembolso hacia la cuenta común. Si debía cubrirse íntegramente con el bote común sin generar deudas personales, corrígelo con void_or_correct_entry usando splitMode='SHARED_POOL'.");
         }
 
         return new RecordExpenseResponse(
