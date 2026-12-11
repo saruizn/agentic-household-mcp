@@ -29,6 +29,11 @@ namespace Core.Infrastructure.Persistence.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<string>("ActorUserId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
                     b.Property<DateTimeOffset>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -49,7 +54,7 @@ namespace Core.Infrastructure.Persistence.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("IdempotencyKey", "RequestName")
+                    b.HasIndex("ActorUserId", "IdempotencyKey", "RequestName")
                         .IsUnique();
 
                     b.ToTable("idempotency_records", "core");
@@ -126,7 +131,6 @@ namespace Core.Infrastructure.Persistence.Migrations
             modelBuilder.Entity("Core.Domain.MemberInvite", b =>
                 {
                     b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
                     b.Property<DateTimeOffset?>("ClaimedAtUtc")
@@ -169,7 +173,6 @@ namespace Core.Infrastructure.Persistence.Migrations
             modelBuilder.Entity("Core.Domain.Workspace", b =>
                 {
                     b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
                     b.Property<DateTimeOffset>("CreatedAtUtc")
@@ -193,7 +196,6 @@ namespace Core.Infrastructure.Persistence.Migrations
             modelBuilder.Entity("Core.Domain.WorkspaceMember", b =>
                 {
                     b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
                     b.Property<string>("Alias")
@@ -242,7 +244,6 @@ namespace Core.Infrastructure.Persistence.Migrations
             modelBuilder.Entity("Core.Domain.WorkspaceModule", b =>
                 {
                     b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
                     b.Property<bool>("IsEnabled")
@@ -270,7 +271,6 @@ namespace Core.Infrastructure.Persistence.Migrations
             modelBuilder.Entity("Core.Domain.WorkspaceNote", b =>
                 {
                     b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
                     b.Property<string>("Content")

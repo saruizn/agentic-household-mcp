@@ -66,35 +66,37 @@ public sealed class MediatorAndContractsTests
         public int Increment() => Interlocked.Increment(ref _count);
     }
 
-    private sealed class FakeCurrentUser : ICurrentUser
+    private sealed class FakeCurrentUser(string userId = "user-test-1") : ICurrentUser
     {
         public bool IsAuthenticated => true;
-        public string UserId => "user-test-1";
-        public string? Email => "test@example.com";
-        public string? DisplayName => "Test User";
+        public string UserId { get; set; } = userId;
+        public string? Email => $"{UserId}@example.com";
+        public string? DisplayName => UserId;
     }
 
     private sealed class InMemoryIdempotencyStore : IIdempotencyStore
     {
-        private readonly Dictionary<(Guid, string), string> _store = [];
+        private readonly Dictionary<(string, Guid, string), string> _store = [];
         public int SaveCount { get; private set; }
 
         public Task<string?> TryGetResponseJsonAsync(
             Guid idempotencyKey,
             string requestName,
+            string actorUserId,
             Guid? workspaceId,
             CancellationToken cancellationToken = default) =>
-            Task.FromResult(_store.TryGetValue((idempotencyKey, requestName), out var json) ? json : null);
+            Task.FromResult(_store.TryGetValue((actorUserId, idempotencyKey, requestName), out var json) ? json : null);
 
         public Task SaveResponseJsonAsync(
             Guid idempotencyKey,
             string requestName,
+            string actorUserId,
             Guid? workspaceId,
             string responseJson,
             CancellationToken cancellationToken = default)
         {
             SaveCount++;
-            _store[(idempotencyKey, requestName)] = responseJson;
+            _store[(actorUserId, idempotencyKey, requestName)] = responseJson;
             return Task.CompletedTask;
         }
     }
@@ -147,6 +149,50 @@ public sealed class MediatorAndContractsTests
         second.Value.ExecutionCount.ShouldBe(1);
         counter.Count.ShouldBe(1);
         uow.TransactionCount.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task IdempotencyBehaviorShouldIsolateCachedResponsesAcrossDifferentActorsWithSameKey()
+    {
+        var services = new ServiceCollection();
+        var counter = new ExecutionCounter();
+        var uow = new FakeUnitOfWork();
+        var currentUser = new FakeCurrentUser("user-ana-1");
+
+        services.AddLogging();
+        services.AddSingleton(counter);
+        services.AddSingleton<ICurrentUser>(currentUser);
+        services.AddSingleton<IIdempotencyStore, InMemoryIdempotencyStore>();
+        services.AddSingleton<IUnitOfWork>(uow);
+        services.AddBuildingBlocksApplication(typeof(MediatorAndContractsTests).Assembly);
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+
+        var sharedPredictableKey = Guid.Parse("11111111-1111-1111-1111-111111111111");
+
+        var actorAResult = await sender.SendAsync(new SampleCommand(sharedPredictableKey, null, "casa-pareja"));
+        actorAResult.IsSuccess.ShouldBeTrue();
+        actorAResult.Value.Echo.ShouldBe("CASA-PAREJA");
+        actorAResult.Value.ExecutionCount.ShouldBe(1);
+
+        // Different authenticated actor reusing the exact same predictable LLM-generated UUID
+        currentUser.UserId = "user-marta-2";
+        var actorBResult = await sender.SendAsync(new SampleCommand(sharedPredictableKey, null, "piso-compartido"));
+        actorBResult.IsSuccess.ShouldBeTrue();
+        actorBResult.Value.Echo.ShouldBe("PISO-COMPARTIDO");
+        actorBResult.Value.ExecutionCount.ShouldBe(2);
+        counter.Count.ShouldBe(2);
+        uow.TransactionCount.ShouldBe(2);
+
+        // Actor A retrying still hits Actor A's own cached response without re-executing
+        currentUser.UserId = "user-ana-1";
+        var actorARetry = await sender.SendAsync(new SampleCommand(sharedPredictableKey, null, "casa-pareja"));
+        actorARetry.IsSuccess.ShouldBeTrue();
+        actorARetry.Value.Echo.ShouldBe("CASA-PAREJA");
+        actorARetry.Value.ExecutionCount.ShouldBe(1);
+        counter.Count.ShouldBe(2);
     }
 
     [Fact]

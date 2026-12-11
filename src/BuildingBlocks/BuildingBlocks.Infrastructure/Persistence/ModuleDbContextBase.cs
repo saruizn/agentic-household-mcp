@@ -38,8 +38,9 @@ public abstract class ModuleDbContextBase(DbContextOptions options) : DbContext(
             entity.ToTable("idempotency_records");
             entity.HasKey(x => x.Id);
             entity.Property(x => x.RequestName).HasMaxLength(256).IsRequired();
+            entity.Property(x => x.ActorUserId).HasMaxLength(256).IsRequired();
             entity.Property(x => x.ResponseJson).HasColumnType("jsonb").IsRequired();
-            entity.HasIndex(x => new { x.IdempotencyKey, x.RequestName }).IsUnique();
+            entity.HasIndex(x => new { x.ActorUserId, x.IdempotencyKey, x.RequestName }).IsUnique();
         });
     }
 }

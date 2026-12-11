@@ -26,6 +26,7 @@ public sealed class IdempotencyRecord
     public Guid Id { get; set; }
     public Guid IdempotencyKey { get; set; }
     public string RequestName { get; set; } = string.Empty;
+    public string ActorUserId { get; set; } = string.Empty;
     public Guid? WorkspaceId { get; set; }
     public string ResponseJson { get; set; } = string.Empty;
     public DateTimeOffset CreatedAtUtc { get; set; }

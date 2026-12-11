@@ -29,6 +29,11 @@ namespace Finance.Infrastructure.Persistence.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<string>("ActorUserId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
                     b.Property<DateTimeOffset>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -49,7 +54,7 @@ namespace Finance.Infrastructure.Persistence.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("IdempotencyKey", "RequestName")
+                    b.HasIndex("ActorUserId", "IdempotencyKey", "RequestName")
                         .IsUnique();
 
                     b.ToTable("idempotency_records", "finance");
