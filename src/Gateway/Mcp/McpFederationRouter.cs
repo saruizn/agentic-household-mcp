@@ -27,19 +27,61 @@ public sealed class CollectionOfBackends : List<McpBackendTarget>;
 
 public sealed record DevTokenRequest(string UserId, string? Email = null, string? DisplayName = null);
 
+public sealed class McpToolRouteRegistry(TimeSpan? ttl = null)
+{
+    private readonly TimeSpan _ttl = ttl ?? TimeSpan.FromMinutes(5);
+    private readonly ConcurrentDictionary<string, McpBackendTarget> _routes = new(StringComparer.Ordinal);
+    private long _lastRefreshTicks;
+
+    public bool IsStale(DateTimeOffset now)
+    {
+        var last = Interlocked.Read(ref _lastRefreshTicks);
+        return last == 0 || (now.UtcTicks - last) > _ttl.Ticks;
+    }
+
+    public bool TryGetRoute(string toolName, DateTimeOffset now, out McpBackendTarget? backend)
+    {
+        if (IsStale(now))
+        {
+            backend = null;
+            return false;
+        }
+
+        return _routes.TryGetValue(toolName, out backend);
+    }
+
+    public void UpdateRoutes(IEnumerable<(string ToolName, McpBackendTarget Backend)> discovered, DateTimeOffset now)
+    {
+        var fresh = new Dictionary<string, McpBackendTarget>(StringComparer.Ordinal);
+        foreach (var (toolName, backend) in discovered)
+        {
+            fresh[toolName] = backend;
+        }
+
+        _routes.Clear();
+        foreach (var kv in fresh)
+        {
+            _routes[kv.Key] = kv.Value;
+        }
+
+        Interlocked.Exchange(ref _lastRefreshTicks, now.UtcTicks);
+    }
+}
+
 public sealed class McpFederationRouter(
     IOptions<McpFederationOptions> options,
     IHttpClientFactory httpClientFactory,
     IHttpContextAccessor httpContextAccessor,
+    McpToolRouteRegistry routeRegistry,
     ILogger<McpFederationRouter> logger)
 {
     private static readonly ActivitySource ActivitySource = new("AgenticHousehold");
-    private readonly ConcurrentDictionary<string, McpBackendTarget> _toolRoutes = new(StringComparer.Ordinal);
 
     public async Task<ListToolsResult> ListToolsAsync(CancellationToken cancellationToken)
     {
         using var activity = ActivitySource.StartActivity("Gateway MCP tools/list", ActivityKind.Server);
         var allTools = new List<Tool>();
+        var discoveredRoutes = new List<(string ToolName, McpBackendTarget Backend)>();
 
         foreach (var backend in options.Value.Backends)
         {
@@ -47,11 +89,12 @@ public sealed class McpFederationRouter(
             var tools = await client.ListToolsAsync(cancellationToken: cancellationToken);
             foreach (var tool in tools)
             {
-                _toolRoutes[tool.Name] = backend;
+                discoveredRoutes.Add((tool.Name, backend));
                 allTools.Add(tool.ProtocolTool);
             }
         }
 
+        routeRegistry.UpdateRoutes(discoveredRoutes, DateTimeOffset.UtcNow);
         activity?.SetTag("mcp.tools.count", allTools.Count);
         return new ListToolsResult { Tools = allTools };
     }
@@ -63,10 +106,11 @@ public sealed class McpFederationRouter(
         using var activity = ActivitySource.StartActivity($"Gateway MCP tools/call {request.Name}", ActivityKind.Server);
         activity?.SetTag("mcp.tool.name", request.Name);
 
-        if (!_toolRoutes.TryGetValue(request.Name, out var backend))
+        var now = DateTimeOffset.UtcNow;
+        if (!routeRegistry.TryGetRoute(request.Name, now, out var backend) || backend is null)
         {
             await ListToolsAsync(cancellationToken);
-            if (!_toolRoutes.TryGetValue(request.Name, out backend))
+            if (!routeRegistry.TryGetRoute(request.Name, DateTimeOffset.UtcNow, out backend) || backend is null)
             {
                 return McpResponseFormatter.ToErrorCallToolResult(DomainError.NotFound(
                     "TOOL_NOT_FOUND",

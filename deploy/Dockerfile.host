@@ -11,4 +11,5 @@ COPY --from=build /app/publish .
 RUN printf '#!/bin/sh\nexec dotnet /app/%s "$@"\n' "$ENTRY_DLL" > /app/start.sh && chmod +x /app/start.sh
 EXPOSE 8080
 ENV ASPNETCORE_URLS=http://+:8080
+USER $APP_UID
 ENTRYPOINT ["/app/start.sh"]

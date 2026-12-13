@@ -338,4 +338,33 @@ public sealed class MediatorAndContractsTests
                 ValidateLifetime = true,
             }, out _));
     }
+
+    [Fact]
+    public void JwtSecurityGuardShouldFailFastInProductionWithDefaultOrWeakKey()
+    {
+        var prod = new FakeHostEnvironment("Production");
+        var dev = new FakeHostEnvironment("Development");
+
+        Should.Throw<InvalidOperationException>(() =>
+            AuthenticationExtensions.ValidateSecurityConfiguration(new JwtAuthOptions(), prod));
+
+        Should.Throw<InvalidOperationException>(() =>
+            AuthenticationExtensions.ValidateSecurityConfiguration(new JwtAuthOptions { SigningKey = "too-short" }, prod));
+
+        Should.NotThrow(() =>
+            AuthenticationExtensions.ValidateSecurityConfiguration(new JwtAuthOptions(), dev));
+
+        Should.NotThrow(() =>
+            AuthenticationExtensions.ValidateSecurityConfiguration(
+                new JwtAuthOptions { SigningKey = "production-secret-signing-key-at-least-32-chars-long!" },
+                prod));
+    }
+
+    private sealed class FakeHostEnvironment(string environmentName) : Microsoft.Extensions.Hosting.IHostEnvironment
+    {
+        public string EnvironmentName { get; set; } = environmentName;
+        public string ApplicationName { get; set; } = "TestApp";
+        public string ContentRootPath { get; set; } = string.Empty;
+        public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } = null!;
+    }
 }
