@@ -97,11 +97,11 @@ This repository is monitored and evaluated by the companion repo-agnostic contro
 
 ## Testing Strategy & Living Regression Ledger
 
-Strict compilation (`TreatWarningsAsErrors=true`, `Nullable=enable`, `AnalysisLevel=latest-recommended`) backed by a **49-test** 4-tier automated pyramid on `main` (continuously grown from live LLM evaluations — see the **[Testing & Agentic Evaluation Ledger](docs/testing-evolution.md)**):
+Strict compilation (`TreatWarningsAsErrors=true`, `Nullable=enable`, `AnalysisLevel=latest-recommended`) backed by a **50-test** 4-tier automated pyramid on `main` (continuously grown from live LLM evaluations — see the **[Testing & Agentic Evaluation Ledger](docs/testing-evolution.md)**):
 
 | Tier | Filter | Tests on `main` | Stack | Coverage |
 |---|---|---:|---|---|
-| **1. Unit** | `Category=Unit` | **28** *(+10 in PR #2)* | xUnit + Shouldly | Domain invariants, *largest remainder* rounding, state machines, validators, actor-scoped idempotency, mediator behaviors. |
+| **1. Unit** | `Category=Unit` | **29** *(+10 in PR #2)* | xUnit + Shouldly | Domain invariants, *largest remainder* rounding, state machines, validators, JWT security guards, atomic actor-scoped idempotency, mediator behaviors. |
 | **2. Architecture** | `Category=Architecture` | **7** | `NetArchTest` | Zero infra deps in `*.Domain`, zero EF Core in `*.Application`, zero cross-module references. |
 | **3. Integration** | `Category=Integration` | **6** | `Testcontainers` + `WebApplicationFactory` | Real PostgreSQL migrations, `Outbox → RabbitMQ → Inbox` delivery, idempotency replay. |
 | **4. End-to-End MCP** | `Category=E2E` | **8** | Multi-host + `McpClient` + JWT | Full `Gateway /mcp` contract across all 14 Core & Finance use cases + negative/RBAC paths. |

@@ -30,9 +30,10 @@ How the deterministic test suite in `saruizn/agentic-household-mcp` has evolved 
 | **[Run #1](testing-runs/run-01-sentinel-iso4217.md)** (`Issue #1` → open `PR #2`) | 2026-12-11 | *+10 queued* (`Finance`) | — | — | — | *(57 w/ PR #2)* | ISO-4217 currency edge cases (`"123"`, `"€€€"`, `" eur "`) in `configure_finance_workspace` (`ConfigureFinanceWorkspaceValidatorTests.cs`). |
 | **[Run #2](testing-runs/run-02-hydrogen-initial-telemetry.md)** (`fix/idempotency-actor-scope`, `4bb9bbf`) | 2026-12-11 | **27** (`8` / `8` / `11`) | **7** | **6** | **8** | **48** | **Critical cross-tenant security bug:** LLM reused deterministic `idempotencyKey` across distinct users; scoped `idempotency_records` by `ActorUserId` + EF migrations + isolation test. |
 | **[Run #2](testing-runs/run-02-hydrogen-initial-telemetry.md)** (`fix/shared-pool-tool-ux`, `937c0ac`) | 2026-12-11 | **28** (`8` / `8` / `12`) | **7** | **6** | **8** | **49** | **Agentic UX ambiguity:** `SHARED_POOL` payer + `EQUAL` line generated pool-reimbursement debt; clarified MCP tool descriptions + added actionable Part-3 warning + unit test. |
+| **Security & Reliability Audit** (`fix/gateway-security-and-routing`, `fix/atomic-idempotency-and-messaging`, `1d0381d`) | 2026-12-13 | **29** (`9` / `8` / `12`) | **7** | **6** | **8** | **50** | **Production hardening:** Fail-fast JWT key guard in `Production`, Playground/CORS lock-down, cached MCP tool route registry, atomic `IdempotencyBehavior` transaction boundary, RabbitMQ DLQ bounded retries, PG advisory migration lock, non-root `Dockerfile.host`. |
 
-> **Current `main` state:** **49** deterministic automated tests (**35** fast Unit + Architecture + **6** Testcontainers Integration + **8** Aspire/Multi-host MCP E2E), compiled with `TreatWarningsAsErrors=true` (**0 warnings, 0 errors**).
-> Companion harness (`saruizn/agentic-ops-harness`) adds **20** automated tests (`12` Unit + `3` Architecture + `5` Integration over real SQLite WAL + in-process MCP server).
+> **Current `main` state:** **50** deterministic automated tests (**36** fast Unit + Architecture + **6** Testcontainers Integration + **8** Aspire/Multi-host MCP E2E), compiled with `TreatWarningsAsErrors=true` (**0 warnings, 0 errors**).
+> Companion harness (`saruizn/agentic-ops-harness`) adds **25** automated tests (`16` Unit + `3` Architecture + `6` Integration over real SQLite WAL + in-process MCP server).
 
 ---
 
