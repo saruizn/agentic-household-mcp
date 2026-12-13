@@ -16,12 +16,22 @@ var builder = Directory.Exists(wwwrootCandidate)
     : WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
-builder.Services.AddHouseholdJwtAuthentication(builder.Configuration);
+builder.Services.AddHouseholdJwtAuthentication(builder.Configuration, builder.Environment);
 
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
 builder.Services.AddCors(options =>
 {
     options.AddDefaultPolicy(policy =>
-        policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod());
+    {
+        if (allowedOrigins.Length > 0 && !allowedOrigins.Contains("*", StringComparer.Ordinal))
+        {
+            policy.WithOrigins(allowedOrigins).AllowAnyHeader().AllowAnyMethod();
+        }
+        else if (!builder.Environment.IsProduction() || allowedOrigins.Contains("*", StringComparer.Ordinal))
+        {
+            policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod();
+        }
+    });
 });
 
 builder.Services.AddRateLimiter(options =>
@@ -77,6 +87,7 @@ builder.Services.Configure<McpFederationOptions>(options =>
     }
 });
 
+builder.Services.AddSingleton(new McpToolRouteRegistry());
 builder.Services.AddScoped<McpFederationRouter>();
 
 builder.Services
@@ -135,8 +146,8 @@ app.MapMcp("/mcp")
     .RequireAuthorization()
     .RequireRateLimiting("gateway-default");
 
-// Dev / Ephemeral Preview token issuer for Playground human testing
-if (app.Configuration.GetValue("Playground:EnableDevTokens", true))
+// Dev / Ephemeral Preview token issuer for Playground human testing (disabled by default in Production)
+if (app.Configuration.GetValue("Playground:EnableDevTokens", app.Environment.IsDevelopment()))
 {
     app.MapPost("/dev/token", (DevTokenRequest request, IOptions<JwtAuthOptions> jwtOptions) =>
     {

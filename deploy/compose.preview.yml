@@ -32,6 +32,7 @@ services:
         PROJECT_PATH: src/Modules/Core/Core.Host/Core.Host.csproj
         ENTRY_DLL: Core.Host.dll
     environment:
+      ASPNETCORE_ENVIRONMENT: Preview
       ConnectionStrings__coredb: Host=postgres;Database=coredb;Username=postgres;Password=${POSTGRES_PASSWORD:-postgres}
       ConnectionStrings__messaging: amqp://guest:guest@rabbitmq:5672
       Database__AutoMigrate: "true"
@@ -51,6 +52,7 @@ services:
         PROJECT_PATH: src/Modules/Finance/Finance.Host/Finance.Host.csproj
         ENTRY_DLL: Finance.Host.dll
     environment:
+      ASPNETCORE_ENVIRONMENT: Preview
       ConnectionStrings__financedb: Host=postgres;Database=financedb;Username=postgres;Password=${POSTGRES_PASSWORD:-postgres}
       ConnectionStrings__messaging: amqp://guest:guest@rabbitmq:5672
       Database__AutoMigrate: "true"
@@ -72,6 +74,7 @@ services:
     ports:
       - "${GATEWAY_PORT:-8080}:8080"
     environment:
+      ASPNETCORE_ENVIRONMENT: Preview
       Playground__EnableDevTokens: "true"
       Jwt__SigningKey: ${JWT_SIGNING_KEY:-agentic-household-dev-signing-key-change-in-production-32bytes!}
       McpFederation__Backends__0__Name: core

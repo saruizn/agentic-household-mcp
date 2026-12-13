@@ -15,7 +15,7 @@ using Microsoft.EntityFrameworkCore;
 var builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
-builder.Services.AddHouseholdJwtAuthentication(builder.Configuration);
+builder.Services.AddHouseholdJwtAuthentication(builder.Configuration, builder.Environment);
 builder.Services.AddBuildingBlocksApplication(typeof(CreateWorkspaceCommand).Assembly);
 builder.Services.AddCoreInfrastructure(
     builder.Configuration,

@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 
 namespace BuildingBlocks.Infrastructure.Auth;
@@ -89,15 +90,33 @@ public sealed class HttpContextCurrentUser(IHttpContextAccessor httpContextAcces
 
 public static class AuthenticationExtensions
 {
+    public static void ValidateSecurityConfiguration(JwtAuthOptions options, IHostEnvironment? environment)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        if (environment is not null && environment.IsProduction())
+        {
+            if (string.IsNullOrWhiteSpace(options.SigningKey) ||
+                options.SigningKey.Length < 32 ||
+                string.Equals(options.SigningKey, JwtAuthOptions.DefaultDevSigningKey, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "Jwt:SigningKey must be configured to a strong secret (>= 32 characters) distinct from DefaultDevSigningKey in Production.");
+            }
+        }
+    }
+
     public static IServiceCollection AddHouseholdJwtAuthentication(
         this IServiceCollection services,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        IHostEnvironment? environment = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configuration);
 
         var jwtOptions = new JwtAuthOptions();
         configuration.GetSection(JwtAuthOptions.SectionName).Bind(jwtOptions);
+        ValidateSecurityConfiguration(jwtOptions, environment);
         services.Configure<JwtAuthOptions>(configuration.GetSection(JwtAuthOptions.SectionName));
 
         services.AddHttpContextAccessor();
