@@ -158,3 +158,43 @@ public static class IntegrationEventRouting
                 : char.ToLowerInvariant(ch).ToString()));
     }
 }
+
+public static class DatabaseMigrationExtensions
+{
+    public static async Task MigrateWithAdvisoryLockAsync(
+        this DbContext dbContext,
+        string lockKey,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        ArgumentException.ThrowIfNullOrWhiteSpace(lockKey);
+
+        if (!dbContext.Database.IsNpgsql())
+        {
+            await dbContext.Database.MigrateAsync(cancellationToken);
+            return;
+        }
+
+        await dbContext.Database.OpenConnectionAsync(cancellationToken);
+        try
+        {
+            await dbContext.Database.ExecuteSqlInterpolatedAsync(
+                $"SELECT pg_advisory_lock(hashtext({lockKey}))",
+                cancellationToken);
+            try
+            {
+                await dbContext.Database.MigrateAsync(cancellationToken);
+            }
+            finally
+            {
+                await dbContext.Database.ExecuteSqlInterpolatedAsync(
+                    $"SELECT pg_advisory_unlock(hashtext({lockKey}))",
+                    cancellationToken);
+            }
+        }
+        finally
+        {
+            await dbContext.Database.CloseConnectionAsync();
+        }
+    }
+}
