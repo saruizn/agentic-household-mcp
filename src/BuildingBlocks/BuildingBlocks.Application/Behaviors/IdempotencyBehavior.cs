@@ -8,7 +8,8 @@ namespace BuildingBlocks.Application.Behaviors;
 public sealed class IdempotencyBehavior<TRequest, TResponse>(
     ILogger<IdempotencyBehavior<TRequest, TResponse>> logger,
     IIdempotencyStore? idempotencyStore = null,
-    ICurrentUser? currentUser = null)
+    ICurrentUser? currentUser = null,
+    IUnitOfWork? unitOfWork = null)
     : IPipelineBehavior<TRequest, TResponse>
     where TRequest : IRequest<TResponse>
 {
@@ -57,21 +58,28 @@ public sealed class IdempotencyBehavior<TRequest, TResponse>(
             return DeserializeSuccessResponse(cachedJson);
         }
 
-        var response = await nextStep();
-
-        if (response is IResult result && result.IsSuccess)
+        async Task<TResponse> ExecuteAndPersistAsync(CancellationToken ct)
         {
-            var payloadJson = SerializeSuccessResponse(response);
-            await idempotencyStore.SaveResponseJsonAsync(
-                idempotent.IdempotencyKey,
-                requestName,
-                actorUserId,
-                idempotent.WorkspaceId,
-                payloadJson,
-                cancellationToken);
+            var response = await nextStep();
+
+            if (response is IResult result && result.IsSuccess)
+            {
+                var payloadJson = SerializeSuccessResponse(response);
+                await idempotencyStore.SaveResponseJsonAsync(
+                    idempotent.IdempotencyKey,
+                    requestName,
+                    actorUserId,
+                    idempotent.WorkspaceId,
+                    payloadJson,
+                    ct);
+            }
+
+            return response;
         }
 
-        return response;
+        return unitOfWork is not null
+            ? await unitOfWork.ExecuteInTransactionAsync(ExecuteAndPersistAsync, cancellationToken)
+            : await ExecuteAndPersistAsync(cancellationToken);
     }
 
     private static string SerializeSuccessResponse(TResponse response)

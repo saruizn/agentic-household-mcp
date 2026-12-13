@@ -104,17 +104,58 @@ public sealed class MediatorAndContractsTests
     private sealed class FakeUnitOfWork : IUnitOfWork
     {
         public int TransactionCount { get; private set; }
+        public bool IsInTransaction { get; private set; }
 
-        public Task<TResponse> ExecuteInTransactionAsync<TResponse>(
+        public async Task<TResponse> ExecuteInTransactionAsync<TResponse>(
             Func<CancellationToken, Task<TResponse>> action,
             CancellationToken cancellationToken = default)
         {
+            if (IsInTransaction)
+            {
+                return await action(cancellationToken);
+            }
+
             TransactionCount++;
-            return action(cancellationToken);
+            IsInTransaction = true;
+            try
+            {
+                return await action(cancellationToken);
+            }
+            finally
+            {
+                IsInTransaction = false;
+            }
         }
 
         public Task<int> SaveChangesAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult(0);
+    }
+
+    private sealed class TransactionAssertingIdempotencyStore(FakeUnitOfWork uow) : IIdempotencyStore
+    {
+        private readonly Dictionary<(string, Guid, string), string> _store = [];
+        public bool SavedInsideTransaction { get; private set; }
+
+        public Task<string?> TryGetResponseJsonAsync(
+            Guid idempotencyKey,
+            string requestName,
+            string actorUserId,
+            Guid? workspaceId,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(_store.TryGetValue((actorUserId, idempotencyKey, requestName), out var json) ? json : null);
+
+        public Task SaveResponseJsonAsync(
+            Guid idempotencyKey,
+            string requestName,
+            string actorUserId,
+            Guid? workspaceId,
+            string responseJson,
+            CancellationToken cancellationToken = default)
+        {
+            SavedInsideTransaction = uow.IsInTransaction;
+            _store[(actorUserId, idempotencyKey, requestName)] = responseJson;
+            return Task.CompletedTask;
+        }
     }
 
     [Fact]
@@ -123,11 +164,12 @@ public sealed class MediatorAndContractsTests
         var services = new ServiceCollection();
         var counter = new ExecutionCounter();
         var uow = new FakeUnitOfWork();
+        var store = new TransactionAssertingIdempotencyStore(uow);
 
         services.AddLogging();
         services.AddSingleton(counter);
         services.AddSingleton<ICurrentUser>(new FakeCurrentUser());
-        services.AddSingleton<IIdempotencyStore, InMemoryIdempotencyStore>();
+        services.AddSingleton<IIdempotencyStore>(store);
         services.AddSingleton<IUnitOfWork>(uow);
         services.AddBuildingBlocksApplication(typeof(MediatorAndContractsTests).Assembly);
 
@@ -144,6 +186,7 @@ public sealed class MediatorAndContractsTests
         first.IsSuccess.ShouldBeTrue();
         first.Value.Echo.ShouldBe("HOGAR");
         first.Value.ExecutionCount.ShouldBe(1);
+        store.SavedInsideTransaction.ShouldBeTrue();
 
         second.IsSuccess.ShouldBeTrue();
         second.Value.ExecutionCount.ShouldBe(1);

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -26,11 +27,14 @@ public sealed class RabbitMqConsumerBackgroundService<TDbContext>(
     ILogger<RabbitMqConsumerBackgroundService<TDbContext>> logger) : BackgroundService
     where TDbContext : ModuleDbContextBase
 {
+    private const int MaxDeliveryAttempts = 3;
     private static readonly ActivitySource ActivitySource = new("AgenticHousehold");
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
 
     private readonly Dictionary<string, Type> _eventTypeMap = subscriptions
         .ToDictionary(s => s.EventType.Name, s => s.EventType, StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, int> _deliveryAttempts = new(StringComparer.Ordinal);
+    private readonly string _deadLetterQueueName = $"{queueName}.dlq";
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -63,6 +67,14 @@ public sealed class RabbitMqConsumerBackgroundService<TDbContext>(
                     arguments: null,
                     cancellationToken: stoppingToken);
 
+                await channel.QueueDeclareAsync(
+                    queue: _deadLetterQueueName,
+                    durable: true,
+                    exclusive: false,
+                    autoDelete: false,
+                    arguments: null,
+                    cancellationToken: stoppingToken);
+
                 foreach (var subscription in subscriptions)
                 {
                     await channel.QueueBindAsync(
@@ -76,17 +88,32 @@ public sealed class RabbitMqConsumerBackgroundService<TDbContext>(
                 await channel.BasicQosAsync(0, 10, false, stoppingToken);
 
                 var consumer = new AsyncEventingBasicConsumer(channel);
-                consumer.ReceivedAsync += async (_, args) =>
+                consumer.ReceivedAsync += async (sender, args) =>
                 {
+                    var messageKey = args.BasicProperties.MessageId ?? $"delivery:{args.DeliveryTag}";
                     try
                     {
                         await HandleMessageAsync(args, stoppingToken);
+                        _deliveryAttempts.TryRemove(messageKey, out _);
                         await channel.BasicAckAsync(args.DeliveryTag, multiple: false, stoppingToken);
                     }
                     catch (Exception ex)
                     {
-                        LogMessageProcessingError(logger, consumerName, args.BasicProperties.MessageId ?? "unknown", ex);
-                        await channel.BasicNackAsync(args.DeliveryTag, multiple: false, requeue: true, stoppingToken);
+                        var attempts = _deliveryAttempts.AddOrUpdate(messageKey, 1, static (_, c) => c + 1);
+                        var isPermanentPoison = ex is JsonException || attempts >= MaxDeliveryAttempts;
+
+                        if (isPermanentPoison)
+                        {
+                            _deliveryAttempts.TryRemove(messageKey, out _);
+                            LogMessageDeadLettered(logger, consumerName, messageKey, attempts, ex);
+                            await PublishToDeadLetterQueueAsync(channel, args, ex.Message, stoppingToken);
+                            await channel.BasicAckAsync(args.DeliveryTag, multiple: false, stoppingToken);
+                        }
+                        else
+                        {
+                            LogMessageProcessingError(logger, consumerName, messageKey, ex);
+                            await channel.BasicNackAsync(args.DeliveryTag, multiple: false, requeue: true, stoppingToken);
+                        }
                     }
                 };
 
@@ -242,9 +269,47 @@ public sealed class RabbitMqConsumerBackgroundService<TDbContext>(
             new EventId(2205, nameof(RabbitMqConsumerBackgroundService<>)),
             "Inbox duplicate skipped by {ConsumerName} for event {EventId}");
 
+    private async Task PublishToDeadLetterQueueAsync(
+        IChannel channel,
+        BasicDeliverEventArgs args,
+        string errorReason,
+        CancellationToken cancellationToken)
+    {
+        var headers = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["x-original-queue"] = queueName,
+            ["x-original-routing-key"] = args.RoutingKey,
+            ["x-dead-letter-reason"] = errorReason.Length > 500 ? errorReason[..500] : errorReason,
+            ["x-dead-lettered-at-utc"] = clock.UtcNow.ToString("O"),
+        };
+
+        var props = new BasicProperties
+        {
+            Persistent = true,
+            MessageId = args.BasicProperties.MessageId,
+            Type = args.BasicProperties.Type,
+            ContentType = args.BasicProperties.ContentType ?? "application/json",
+            Headers = headers,
+        };
+
+        await channel.BasicPublishAsync(
+            exchange: string.Empty,
+            routingKey: _deadLetterQueueName,
+            mandatory: false,
+            basicProperties: props,
+            body: args.Body,
+            cancellationToken: cancellationToken);
+    }
+
     private static readonly Action<ILogger, string, string, Exception?> LogMessageProcessingError =
         LoggerMessage.Define<string, string>(
             LogLevel.Error,
             new EventId(2206, nameof(RabbitMqConsumerBackgroundService<>)),
             "Consumer {ConsumerName} failed processing message {MessageId}");
+
+    private static readonly Action<ILogger, string, string, int, Exception?> LogMessageDeadLettered =
+        LoggerMessage.Define<string, string, int>(
+            LogLevel.Error,
+            new EventId(2207, nameof(RabbitMqConsumerBackgroundService<>)),
+            "Consumer {ConsumerName} dead-lettered poison message {MessageId} after {Attempts} attempt(s)");
 }

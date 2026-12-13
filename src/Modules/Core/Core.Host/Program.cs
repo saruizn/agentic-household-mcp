@@ -40,7 +40,9 @@ if (app.Configuration.GetValue("Database:AutoMigrate", true))
 {
     await using var scope = app.Services.CreateAsyncScope();
     var db = scope.ServiceProvider.GetRequiredService<CoreDbContext>();
-    await db.Database.MigrateAsync();
+    await BuildingBlocks.Infrastructure.Persistence.DatabaseMigrationExtensions.MigrateWithAdvisoryLockAsync(
+        db,
+        "agentic_household_core_migrations");
 }
 
 app.MapDefaultEndpoints();

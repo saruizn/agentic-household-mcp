@@ -41,7 +41,9 @@ if (app.Configuration.GetValue("Database:AutoMigrate", true))
 {
     await using var scope = app.Services.CreateAsyncScope();
     var db = scope.ServiceProvider.GetRequiredService<FinanceDbContext>();
-    await db.Database.MigrateAsync();
+    await BuildingBlocks.Infrastructure.Persistence.DatabaseMigrationExtensions.MigrateWithAdvisoryLockAsync(
+        db,
+        "agentic_household_finance_migrations");
 }
 
 app.MapDefaultEndpoints();
