@@ -427,6 +427,20 @@ public sealed class FinanceDomainTests
         result.Error.Code.ShouldBe("VALIDATION_ERROR");
     }
 
+    [Fact]
+    public void SplitCalculatorByWeightsShouldRejectNegativeWeights()
+    {
+        var ana = Guid.NewGuid();
+        var luis = Guid.NewGuid();
+
+        var result = SplitCalculator.CalculateByWeights(
+            10_000,
+            [new SplitInput(ana, 60m), new SplitInput(luis, -10m)]);
+
+        result.IsFailure.ShouldBeTrue();
+        result.Error.Code.ShouldBe("VALIDATION_ERROR");
+    }
+
     private sealed class FakeCurrentUser(string userId) : ICurrentUser
     {
         public bool IsAuthenticated => true;
