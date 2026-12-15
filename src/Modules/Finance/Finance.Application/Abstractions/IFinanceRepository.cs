@@ -28,4 +28,9 @@ public interface IFinanceRepository
     Task<RecurringExpenseRule?> GetRecurringRuleByIdAsync(Guid workspaceId, Guid ruleId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<RecurringExpenseRule>> GetDueRecurringRulesAsync(DateOnly today, Guid? workspaceId = null, CancellationToken cancellationToken = default);
     void AddRecurringRule(RecurringExpenseRule rule);
+
+    Task<TResult> ExecuteInReadSnapshotAsync<TResult>(
+        Func<CancellationToken, Task<TResult>> action,
+        CancellationToken cancellationToken = default) =>
+        action(cancellationToken);
 }

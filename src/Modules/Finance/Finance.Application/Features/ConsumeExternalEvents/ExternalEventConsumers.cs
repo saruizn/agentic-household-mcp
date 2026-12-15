@@ -100,10 +100,6 @@ public sealed class MemberAddedConsumer(IFinanceRepository repository)
                 integrationEvent.Status,
                 integrationEvent.UserId));
         }
-        else
-        {
-            existing.Update(integrationEvent.Alias, integrationEvent.Role, integrationEvent.Status, integrationEvent.UserId);
-        }
     }
 }
 

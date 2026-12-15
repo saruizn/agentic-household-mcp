@@ -117,6 +117,37 @@ public sealed class FinanceRepository(FinanceDbContext dbContext) : IFinanceRepo
 
     public void AddRecurringRule(RecurringExpenseRule rule) => dbContext.RecurringRules.Add(rule);
 
+    public async Task<TResult> ExecuteInReadSnapshotAsync<TResult>(
+        Func<CancellationToken, Task<TResult>> action,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+
+        if (dbContext.Database.CurrentTransaction is not null || !dbContext.Database.IsNpgsql())
+        {
+            return await action(cancellationToken);
+        }
+
+        var strategy = dbContext.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+            await using var transaction = await dbContext.Database.BeginTransactionAsync(
+                System.Data.IsolationLevel.RepeatableRead,
+                cancellationToken);
+            try
+            {
+                var result = await action(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                return result;
+            }
+            catch
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                throw;
+            }
+        });
+    }
+
     private IQueryable<Expense> QueryExpenses() =>
         dbContext.Expenses
             .Include(x => x.Payers)

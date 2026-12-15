@@ -47,10 +47,10 @@ public sealed class FinanceWorkspaceConfig : Entity<Guid>
         DateTimeOffset now)
     {
         var normalizedCurrency = currency.Trim().ToUpperInvariant();
-        if (normalizedCurrency.Length != 3 || !normalizedCurrency.All(char.IsLetter))
+        if (normalizedCurrency.Length != 3 || !normalizedCurrency.All(char.IsAsciiLetter))
         {
             return DomainError.Validation(
-                $"La moneda '{currency}' no es un código ISO-4217 válido de 3 letras.",
+                $"La moneda '{currency}' no es un código ISO-4217 válido de 3 letras ASCII.",
                 suggestedNextStep: "Usa un código ISO-4217 como EUR, USD o GBP.");
         }
 
