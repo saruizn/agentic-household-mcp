@@ -113,6 +113,13 @@ public static class SplitCalculator
         long totalCents,
         IReadOnlyCollection<SplitInput> participants)
     {
+        if (participants.Any(p => p.WeightOrExactAmount is < 0m))
+        {
+            return DomainError.Validation(
+                "Los pesos de reparto no pueden ser negativos.",
+                suggestedNextStep: "Proporciona pesos mayores o iguales a 0 para cada participante (ej. 60 y 40).");
+        }
+
         var grouped = participants
             .GroupBy(p => p.MemberId)
             .Select(g => new { MemberId = g.Key, Weight = g.Sum(x => x.WeightOrExactAmount ?? 0m) })
