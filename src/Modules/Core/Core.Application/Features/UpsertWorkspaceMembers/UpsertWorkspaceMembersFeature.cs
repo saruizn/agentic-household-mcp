@@ -143,6 +143,15 @@ public sealed class UpsertWorkspaceMembersHandler(
                                 suggestedNextStep: "Solicita a un ADMIN que realice el cambio de rol.");
                         }
 
+                        var existingMember = workspace.FindMemberByAlias(op.Alias);
+                        if (existingMember is not null && existingMember.Role != r && actor.Role != MemberRole.Admin)
+                        {
+                            return DomainError.Forbidden(
+                                "Solo un ADMIN puede modificar el rol de un miembro existente.",
+                                currentContext: $"ActorAlias={actor.Alias}, ActorRole={actor.Role}, TargetAlias={existingMember.Alias}, TargetRole={existingMember.Role}",
+                                suggestedNextStep: "Pide a un ADMIN que ejecute CHANGE_ROLE si es necesario modificar roles.");
+                        }
+
                         parsedRole = r;
                     }
 

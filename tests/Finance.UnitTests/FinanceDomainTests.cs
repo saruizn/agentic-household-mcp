@@ -4,6 +4,7 @@ using BuildingBlocks.Domain;
 using Finance.Application.Abstractions;
 using Finance.Application.Features.ConsumeExternalEvents;
 using Finance.Application.Features.RecordExpense;
+using Finance.Application.Features.VoidOrCorrectEntry;
 using Finance.Domain;
 using Shouldly;
 using Xunit;
@@ -328,6 +329,51 @@ public sealed class FinanceDomainTests
 
         poolReimbursable.IsSuccess.ShouldBeTrue();
         poolReimbursable.Value.Warnings.ShouldContain(w => w.Contains("void_or_correct_entry", StringComparison.Ordinal) && w.Contains("SHARED_POOL", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task VoidOrCorrectSettlementShouldRejectUnknownAccountInReplacement()
+    {
+        var wsId = Guid.NewGuid();
+        var ana = Guid.NewGuid();
+        var luis = Guid.NewGuid();
+        var foreignMemberId = Guid.NewGuid();
+
+        var repo = new InMemoryFinanceRepository(wsId, ana, luis);
+        var original = Settlement.Create(
+            wsId,
+            luis.ToString(),
+            ana.ToString(),
+            5000,
+            "EUR",
+            "Pago inicial",
+            Now,
+            ana,
+            replacesEntryId: null,
+            Now).Value;
+        repo.Settlements.Add(original);
+
+        var handler = new VoidOrCorrectEntryHandler(
+            repo,
+            new FakeCurrentUser("user-ana"),
+            new FixedClock(Now.AddMinutes(5)),
+            new FakeOutboxWriter());
+
+        var invalidReplacement = await handler.HandleAsync(new VoidOrCorrectEntryCommand(
+            Guid.NewGuid(),
+            wsId,
+            original.Id,
+            "Corrección cuenta destino",
+            ReplacementSettlement: new ReplacementSettlementPayload(
+                luis.ToString(),
+                foreignMemberId.ToString(),
+                50m,
+                "Cuenta inexistente")));
+
+        invalidReplacement.IsFailure.ShouldBeTrue();
+        invalidReplacement.Error.Code.ShouldBe("MEMBER_NOT_FOUND");
+        original.Status.ShouldBe(LedgerEntryStatus.Active);
+        repo.Settlements.Count.ShouldBe(1);
     }
 
     private sealed class FakeCurrentUser(string userId) : ICurrentUser

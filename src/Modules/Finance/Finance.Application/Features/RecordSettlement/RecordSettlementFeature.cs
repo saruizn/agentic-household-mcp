@@ -105,13 +105,13 @@ public sealed class RecordSettlementHandler(
 
         foreach (var item in request.Settlements)
         {
-            var fromCheck = ValidateSettlementAccount(item.FromAccount, membersById, access.Config.Id);
+            var fromCheck = FinanceAccessGuard.ValidateSettlementAccount(item.FromAccount, membersById, access.Config.Id);
             if (fromCheck.IsFailure)
             {
                 return fromCheck.Error;
             }
 
-            var toCheck = ValidateSettlementAccount(item.ToAccount, membersById, access.Config.Id);
+            var toCheck = FinanceAccessGuard.ValidateSettlementAccount(item.ToAccount, membersById, access.Config.Id);
             if (toCheck.IsFailure)
             {
                 return toCheck.Error;
@@ -198,27 +198,5 @@ public sealed class RecordSettlementHandler(
                 FinanceAccessGuard.ResolveAccountLabel(t.ToAccount, membersById),
                 MoneyMath.FromCents(t.AmountCents))).ToArray(),
             warnings);
-    }
-
-    private static Result ValidateSettlementAccount(
-        string account,
-        Dictionary<Guid, WorkspaceMemberProjection> membersById,
-        Guid workspaceId)
-    {
-        if (FinanceAccounts.IsSharedPool(account))
-        {
-            return Result.Success();
-        }
-
-        if (!FinanceAccounts.TryParseMemberId(account, out var memberId) || !membersById.ContainsKey(memberId))
-        {
-            return Result.Failure(DomainError.NotFound(
-                "MEMBER_NOT_FOUND",
-                $"La cuenta '{account}' no corresponde a ningún miembro del espacio ni a SHARED_POOL.",
-                suggestedNextStep: $"Consulta core://workspaces/{workspaceId} para obtener los memberId válidos o usa 'SHARED_POOL'."));
-        }
-
-        // Archived members ARE explicitly allowed in settlements so pending balances can be cleared!
-        return Result.Success();
     }
 }
