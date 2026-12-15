@@ -97,11 +97,15 @@ public static class DebtSimplifier
 
                 sharedPoolBalance -= poolPaidCents;
 
+                // Track per-member net contribution within this single expense:
+                // expenseNet[m] = paidBy(m) - allocatedTo(m).
+                var expenseNet = new Dictionary<Guid, long>();
+
                 foreach (var payer in expense.Payers)
                 {
                     if (FinanceAccounts.TryParseMemberId(payer.Account, out var payerMemberId))
                     {
-                        AddBalance(personalBalances, payerMemberId, payer.AmountCents);
+                        AddBalance(expenseNet, payerMemberId, payer.AmountCents);
                     }
                 }
 
@@ -116,30 +120,68 @@ public static class DebtSimplifier
                     foreach (var alloc in line.Allocations)
                     {
                         totalAllocatedToMembers += alloc.AmountCents;
-                        if (poolPaidCents > 0 && expense.Payers.All(p => FinanceAccounts.IsSharedPool(p.Account)))
-                        {
-                            AddBalance(poolPersonalDebt, alloc.MemberId, alloc.AmountCents);
-                        }
-                        else
-                        {
-                            AddBalance(personalBalances, alloc.MemberId, -alloc.AmountCents);
-                        }
+                        AddBalance(expenseNet, alloc.MemberId, -alloc.AmountCents);
                     }
                 }
 
+                // Mathematical identity: sum(expenseNet) == memberPaidCents - totalAllocatedToMembers.
+                // Any non-zero sum represents net funding between members and SHARED_POOL.
                 var memberPaidCents = expense.TotalCents - poolPaidCents;
-                if (poolPaidCents > 0 && memberPaidCents > 0 && totalAllocatedToMembers < memberPaidCents)
+                var poolOffset = memberPaidCents - totalAllocatedToMembers;
+
+                if (poolOffset > 0)
                 {
-                    var diff = memberPaidCents - totalAllocatedToMembers;
-                    foreach (var payer in expense.Payers.Where(p => FinanceAccounts.TryParseMemberId(p.Account, out _)))
+                    // Members fronted money for SHARED_POOL lines: SHARED_POOL owes positive-net members.
+                    var remaining = poolOffset;
+                    foreach (var memberId in expenseNet.Keys.OrderBy(id => id).ToList())
                     {
-                        if (FinanceAccounts.TryParseMemberId(payer.Account, out var mid))
+                        if (remaining <= 0)
                         {
-                            var deduction = Math.Min(diff, payer.AmountCents);
-                            AddBalance(personalBalances, mid, -deduction);
-                            AddBalance(poolPersonalDebt, mid, -deduction);
-                            diff -= deduction;
+                            break;
                         }
+
+                        var net = expenseNet[memberId];
+                        if (net <= 0)
+                        {
+                            continue;
+                        }
+
+                        var shift = Math.Min(remaining, net);
+                        expenseNet[memberId] = net - shift;
+                        AddBalance(poolPersonalDebt, memberId, -shift);
+                        remaining -= shift;
+                    }
+                }
+                else if (poolOffset < 0)
+                {
+                    // SHARED_POOL funded member-allocated lines: negative-net members owe SHARED_POOL.
+                    var remaining = -poolOffset;
+                    foreach (var memberId in expenseNet.Keys.OrderBy(id => id).ToList())
+                    {
+                        if (remaining <= 0)
+                        {
+                            break;
+                        }
+
+                        var net = expenseNet[memberId];
+                        if (net >= 0)
+                        {
+                            continue;
+                        }
+
+                        var shift = Math.Min(remaining, -net);
+                        expenseNet[memberId] = net + shift;
+                        AddBalance(poolPersonalDebt, memberId, shift);
+                        remaining -= shift;
+                    }
+                }
+
+                // After shifting poolOffset, sum(expenseNet) is guaranteed == 0 (strict zero-sum invariant).
+                foreach (var kv in expenseNet)
+                {
+                    if (kv.Value != 0)
+                    {
+                        AddBalance(personalBalances, kv.Key, kv.Value);
                     }
                 }
             }

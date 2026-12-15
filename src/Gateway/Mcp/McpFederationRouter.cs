@@ -84,16 +84,33 @@ public sealed class McpFederationRouter(
         using var activity = ActivitySource.StartActivity("Gateway MCP tools/list", ActivityKind.Server);
         var allTools = new List<Tool>();
         var discoveredRoutes = new List<(string ToolName, McpBackendTarget Backend)>();
+        var succeededBackends = 0;
+        Exception? lastError = null;
 
         foreach (var backend in options.Value.Backends)
         {
-            await using var client = await CreateBackendClientAsync(backend, cancellationToken);
-            var tools = await client.ListToolsAsync(cancellationToken: cancellationToken);
-            foreach (var tool in tools)
+            try
             {
-                discoveredRoutes.Add((tool.Name, backend));
-                allTools.Add(tool.ProtocolTool);
+                await using var client = await CreateBackendClientAsync(backend, cancellationToken);
+                var tools = await client.ListToolsAsync(cancellationToken: cancellationToken);
+                foreach (var tool in tools)
+                {
+                    discoveredRoutes.Add((tool.Name, backend));
+                    allTools.Add(tool.ProtocolTool);
+                }
+
+                succeededBackends++;
             }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                lastError = ex;
+                LogBackendUnavailable(logger, backend.Name, "tools/list", ex);
+            }
+        }
+
+        if (succeededBackends == 0 && lastError is not null)
+        {
+            throw lastError;
         }
 
         routeRegistry.UpdateRoutes(discoveredRoutes, DateTimeOffset.UtcNow);
@@ -140,12 +157,28 @@ public sealed class McpFederationRouter(
     {
         using var activity = ActivitySource.StartActivity("Gateway MCP resources/list", ActivityKind.Server);
         var allResources = new List<Resource>();
+        var succeededBackends = 0;
+        Exception? lastError = null;
 
         foreach (var backend in options.Value.Backends)
         {
-            await using var client = await CreateBackendClientAsync(backend, cancellationToken);
-            var resources = await client.ListResourcesAsync(cancellationToken: cancellationToken);
-            allResources.AddRange(resources.Select(r => r.ProtocolResource));
+            try
+            {
+                await using var client = await CreateBackendClientAsync(backend, cancellationToken);
+                var resources = await client.ListResourcesAsync(cancellationToken: cancellationToken);
+                allResources.AddRange(resources.Select(r => r.ProtocolResource));
+                succeededBackends++;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                lastError = ex;
+                LogBackendUnavailable(logger, backend.Name, "resources/list", ex);
+            }
+        }
+
+        if (succeededBackends == 0 && lastError is not null)
+        {
+            throw lastError;
         }
 
         return new ListResourcesResult { Resources = allResources };
@@ -155,12 +188,28 @@ public sealed class McpFederationRouter(
     {
         using var activity = ActivitySource.StartActivity("Gateway MCP resources/templates/list", ActivityKind.Server);
         var allTemplates = new List<ResourceTemplate>();
+        var succeededBackends = 0;
+        Exception? lastError = null;
 
         foreach (var backend in options.Value.Backends)
         {
-            await using var client = await CreateBackendClientAsync(backend, cancellationToken);
-            var templates = await client.ListResourceTemplatesAsync(cancellationToken: cancellationToken);
-            allTemplates.AddRange(templates.Select(t => t.ProtocolResourceTemplate));
+            try
+            {
+                await using var client = await CreateBackendClientAsync(backend, cancellationToken);
+                var templates = await client.ListResourceTemplatesAsync(cancellationToken: cancellationToken);
+                allTemplates.AddRange(templates.Select(t => t.ProtocolResourceTemplate));
+                succeededBackends++;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                lastError = ex;
+                LogBackendUnavailable(logger, backend.Name, "resources/templates/list", ex);
+            }
+        }
+
+        if (succeededBackends == 0 && lastError is not null)
+        {
+            throw lastError;
         }
 
         return new ListResourceTemplatesResult { ResourceTemplates = allTemplates };
@@ -172,10 +221,11 @@ public sealed class McpFederationRouter(
     {
         ArgumentNullException.ThrowIfNull(request);
 
+        var requestedUri = request.Uri ?? string.Empty;
         using var activity = ActivitySource.StartActivity("Gateway MCP resources/read", ActivityKind.Server);
-        activity?.SetTag("mcp.resource.uri", request.Uri);
+        activity?.SetTag("mcp.resource.uri", requestedUri);
 
-        var schemePrefix = ExtractScheme(request.Uri);
+        var schemePrefix = ExtractScheme(requestedUri);
         var backend = options.Value.Backends.FirstOrDefault(b =>
             string.Equals(b.UriScheme, schemePrefix, StringComparison.OrdinalIgnoreCase));
 
@@ -184,7 +234,7 @@ public sealed class McpFederationRouter(
             var errorText = DomainError.NotFound(
                 "RESOURCE_SCHEME_NOT_FOUND",
                 $"Ningún módulo del Gateway atiende el esquema '{schemePrefix}://'.",
-                currentContext: $"RequestedUri={request.Uri}",
+                currentContext: $"RequestedUri={requestedUri}",
                 suggestedNextStep: "Consulta resources/list o resources/templates/list para obtener los esquemas válidos (core://, finance://).")
                 .ToFormattedAgentMessage();
 
@@ -194,7 +244,7 @@ public sealed class McpFederationRouter(
                 [
                     new TextResourceContents
                     {
-                        Uri = request.Uri,
+                        Uri = requestedUri,
                         MimeType = "text/plain",
                         Text = errorText,
                     },
@@ -204,7 +254,7 @@ public sealed class McpFederationRouter(
 
         activity?.SetTag("mcp.target.backend", backend.Name);
         await using var client = await CreateBackendClientAsync(backend, cancellationToken);
-        return await client.ReadResourceAsync(request.Uri, cancellationToken: cancellationToken);
+        return await client.ReadResourceAsync(requestedUri, cancellationToken: cancellationToken);
     }
 
     private async Task<McpClient> CreateBackendClientAsync(
@@ -236,8 +286,13 @@ public sealed class McpFederationRouter(
         return await McpClient.CreateAsync(transport, cancellationToken: cancellationToken);
     }
 
-    private static string ExtractScheme(string uri)
+    private static string ExtractScheme(string? uri)
     {
+        if (string.IsNullOrWhiteSpace(uri))
+        {
+            return string.Empty;
+        }
+
         var idx = uri.IndexOf("://", StringComparison.Ordinal);
         return idx > 0 ? uri[..idx] : string.Empty;
     }
@@ -247,4 +302,10 @@ public sealed class McpFederationRouter(
             LogLevel.Debug,
             new EventId(3001, nameof(McpFederationRouter)),
             "Federating MCP request to backend {BackendName} at {Endpoint}");
+
+    private static readonly Action<ILogger, string, string, Exception?> LogBackendUnavailable =
+        LoggerMessage.Define<string, string>(
+            LogLevel.Warning,
+            new EventId(3002, nameof(McpFederationRouter)),
+            "MCP backend {BackendName} unavailable during {Operation}; continuing with healthy backends");
 }

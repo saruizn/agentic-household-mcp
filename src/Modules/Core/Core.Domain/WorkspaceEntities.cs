@@ -164,4 +164,12 @@ public sealed class MemberInvite : Entity<Guid>
         ClaimedByUserId = userId;
         ClaimedAtUtc = now;
     }
+
+    internal void Revoke()
+    {
+        if (!IsClaimed)
+        {
+            ExpiresAtUtc = DateTimeOffset.UnixEpoch;
+        }
+    }
 }

@@ -264,6 +264,58 @@ public sealed class WorkspaceDomainTests
         ws.FindMemberById(ana.Id)!.Role.ShouldBe(MemberRole.Admin);
     }
 
+    [Fact]
+    public void CannotDemoteLastLinkedAdminEvenWhenManagedAdminExists()
+    {
+        var ws = Workspace.Create("Piso", "UTC", "user-ana", "Ana", ["FINANCE"], ["Luis"], Now).Value;
+        var ana = ws.FindMemberByUserId("user-ana")!;
+        var luis = ws.FindMemberByAlias("Luis")!;
+
+        // Promote MANAGED Luis to Admin, leaving Ana as sole LINKED Admin.
+        ws.ChangeMemberRole(luis.Id, MemberRole.Admin).IsSuccess.ShouldBeTrue();
+
+        var demoteResult = ws.ChangeMemberRole(ana.Id, MemberRole.Member);
+        demoteResult.IsFailure.ShouldBeTrue();
+        demoteResult.Error.Code.ShouldBe("LAST_LINKED_ADMIN_PROTECTED");
+        ws.FindMemberById(ana.Id)!.Role.ShouldBe(MemberRole.Admin);
+    }
+
+    [Fact]
+    public async Task NumericRoleValuesAreRejectedByUpsertWorkspaceMembers()
+    {
+        var ws = Workspace.Create("Piso", "UTC", "user-ana", "Ana", ["FINANCE"], [], Now).Value;
+        var ana = ws.FindMemberByUserId("user-ana")!;
+        var repo = new InMemoryWorkspaceRepository(ws);
+        var handler = new UpsertWorkspaceMembersHandler(repo, new StaticCurrentUser("user-ana"), new FixedClock(Now), new FakeOutboxWriter());
+
+        var result = await handler.HandleAsync(new UpsertWorkspaceMembersCommand(
+            Guid.NewGuid(),
+            ws.Id,
+            [new MemberOperationItem(MemberOperationActions.ChangeRole, MemberId: ana.Id, Role: "2")]));
+
+        result.IsFailure.ShouldBeTrue();
+        result.Error.Code.ShouldBe("VALIDATION_ERROR");
+        ws.FindMemberById(ana.Id)!.Role.ShouldBe(MemberRole.Admin);
+    }
+
+    [Fact]
+    public void UnlinkUserRevokesPriorUnclaimedInvites()
+    {
+        var ws = Workspace.Create("Piso", "UTC", "user-ana", "Ana", ["FINANCE"], ["Luis"], Now).Value;
+        var ana = ws.FindMemberByUserId("user-ana")!;
+        var luis = ws.FindMemberByAlias("Luis")!;
+
+        ws.GenerateInvite(luis.Id, ana.Id, "OLD-INVITE", Now, TimeSpan.FromHours(24)).IsSuccess.ShouldBeTrue();
+        ws.GenerateInvite(luis.Id, ana.Id, "USED-INVITE", Now, TimeSpan.FromHours(24)).IsSuccess.ShouldBeTrue();
+        ws.ClaimInvite("USED-INVITE", "user-luis", Now.AddMinutes(5)).IsSuccess.ShouldBeTrue();
+
+        ws.UnlinkUser(luis.Id).IsSuccess.ShouldBeTrue();
+
+        var replay = ws.ClaimInvite("OLD-INVITE", "user-attacker", Now.AddMinutes(10));
+        replay.IsFailure.ShouldBeTrue();
+        replay.Error.Code.ShouldBe("INVITE_EXPIRED");
+    }
+
     private sealed class FixedClock(DateTimeOffset now) : IClock
     {
         public DateTimeOffset UtcNow => now;

@@ -66,7 +66,10 @@ public sealed class EfIdempotencyStore<TDbContext>(TDbContext dbContext, IClock 
         var record = await dbContext.IdempotencyRecords
             .AsNoTracking()
             .FirstOrDefaultAsync(
-                x => x.ActorUserId == actorUserId && x.IdempotencyKey == idempotencyKey && x.RequestName == requestName,
+                x => x.ActorUserId == actorUserId &&
+                     x.IdempotencyKey == idempotencyKey &&
+                     x.RequestName == requestName &&
+                     x.WorkspaceId == workspaceId,
                 cancellationToken);
 
         return record?.ResponseJson;
@@ -187,9 +190,10 @@ public static class DatabaseMigrationExtensions
             }
             finally
             {
+                using var unlockCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 await dbContext.Database.ExecuteSqlInterpolatedAsync(
                     $"SELECT pg_advisory_unlock(hashtext({lockKey}))",
-                    cancellationToken);
+                    unlockCts.Token);
             }
         }
         finally

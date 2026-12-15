@@ -97,11 +97,11 @@ This repository is monitored and evaluated by the companion repo-agnostic contro
 
 ## Testing Strategy & Living Regression Ledger
 
-Strict compilation (`TreatWarningsAsErrors=true`, `Nullable=enable`, `AnalysisLevel=latest-recommended`) backed by a **68-test** 4-tier automated pyramid on `main` (continuously grown from live LLM evaluations — see the **[Testing & Agentic Evaluation Ledger](docs/testing-evolution.md)**):
+Strict compilation (`TreatWarningsAsErrors=true`, `Nullable=enable`, `AnalysisLevel=latest-recommended`) backed by a **75-test** 4-tier automated pyramid on `main` (continuously grown from live LLM evaluations — see the **[Testing & Agentic Evaluation Ledger](docs/testing-evolution.md)**):
 
 | Tier | Filter | Tests on `main` | Stack | Coverage |
 |---|---|---:|---|---|
-| **1. Unit** | `Category=Unit` | **47** | xUnit + Shouldly | Domain invariants, RBAC guards, ISO-4217 validation, out-of-order consumer idempotency, *largest remainder* rounding, state machines, validators, JWT security guards, atomic actor-scoped idempotency & collision recovery, mediator behaviors. |
+| **1. Unit** | `Category=Unit` | **54** | xUnit + Shouldly | Domain invariants, zero-sum `SHARED_POOL` accounting, RBAC & last-`LINKED`-admin guards, strict named-enum & ISO-4217 validation, out-of-order consumer idempotency, *largest remainder* rounding, state machines, validators, JWT security guards, atomic actor+workspace-scoped idempotency & collision recovery, mediator behaviors. |
 | **2. Architecture** | `Category=Architecture` | **7** | `NetArchTest` | Zero infra deps in `*.Domain`, zero EF Core in `*.Application`, zero cross-module references. |
 | **3. Integration** | `Category=Integration` | **6** | `Testcontainers` + `WebApplicationFactory` | Real PostgreSQL migrations, `Outbox → RabbitMQ → Inbox` delivery, idempotency replay. |
 | **4. End-to-End MCP** | `Category=E2E` | **8** | Multi-host + `McpClient` + JWT | Full `Gateway /mcp` contract across all 14 Core & Finance use cases + negative/RBAC paths. |

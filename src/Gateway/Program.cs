@@ -176,7 +176,9 @@ if (!app.Environment.IsProduction() &&
 }
 
 // YARP reverse proxy for /api/core/* and /api/finance/*
-app.MapReverseProxy().RequireRateLimiting("gateway-default");
+app.MapReverseProxy()
+    .RequireAuthorization()
+    .RequireRateLimiting("gateway-default");
 
 app.Run();
 

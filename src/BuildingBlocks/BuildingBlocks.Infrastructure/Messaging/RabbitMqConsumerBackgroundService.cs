@@ -128,6 +128,13 @@ public sealed class RabbitMqConsumerBackgroundService<TDbContext>(
                     }
                 };
 
+                var channelClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                channel.ChannelShutdownAsync += (_, _) =>
+                {
+                    channelClosed.TrySetResult();
+                    return Task.CompletedTask;
+                };
+
                 await channel.BasicConsumeAsync(
                     queue: queueName,
                     autoAck: false,
@@ -136,7 +143,11 @@ public sealed class RabbitMqConsumerBackgroundService<TDbContext>(
 
                 LogConsumerStarted(logger, consumerName, queueName, null);
 
-                await Task.Delay(Timeout.Infinite, stoppingToken);
+                await Task.WhenAny(channelClosed.Task, Task.Delay(Timeout.Infinite, stoppingToken));
+                if (!stoppingToken.IsCancellationRequested)
+                {
+                    throw new InvalidOperationException($"RabbitMQ channel closed unexpectedly for consumer '{consumerName}'.");
+                }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -216,6 +227,7 @@ public sealed class RabbitMqConsumerBackgroundService<TDbContext>(
         var strategy = dbContext.Database.CreateExecutionStrategy();
         await strategy.ExecuteAsync(async () =>
         {
+            dbContext.ChangeTracker.Clear();
             await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
 
             var duplicateInsideTx = await dbContext.InboxMessages
