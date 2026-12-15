@@ -77,9 +77,39 @@ public sealed class IdempotencyBehavior<TRequest, TResponse>(
             return response;
         }
 
-        return unitOfWork is not null
-            ? await unitOfWork.ExecuteInTransactionAsync(ExecuteAndPersistAsync, cancellationToken)
-            : await ExecuteAndPersistAsync(cancellationToken);
+        try
+        {
+            return unitOfWork is not null
+                ? await unitOfWork.ExecuteInTransactionAsync(ExecuteAndPersistAsync, cancellationToken)
+                : await ExecuteAndPersistAsync(cancellationToken);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // If a concurrent request with the same (ActorUserId, IdempotencyKey, RequestName) won the
+            // unique constraint, our transaction rolled back cleanly; replay the winning cached response.
+            string? winningJson;
+            try
+            {
+                winningJson = await idempotencyStore.TryGetResponseJsonAsync(
+                    idempotent.IdempotencyKey,
+                    requestName,
+                    actorUserId,
+                    idempotent.WorkspaceId,
+                    cancellationToken);
+            }
+            catch
+            {
+                winningJson = null;
+            }
+
+            if (winningJson is not null)
+            {
+                LogIdempotencyHit(logger, requestName, idempotent.IdempotencyKey, null);
+                return DeserializeSuccessResponse(winningJson);
+            }
+
+            throw;
+        }
     }
 
     private static string SerializeSuccessResponse(TResponse response)

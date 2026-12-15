@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Http.Headers;
 using BuildingBlocks.Domain;
@@ -27,16 +26,23 @@ public sealed class CollectionOfBackends : List<McpBackendTarget>;
 
 public sealed record DevTokenRequest(string UserId, string? Email = null, string? DisplayName = null);
 
-public sealed class McpToolRouteRegistry(TimeSpan? ttl = null)
+public sealed class McpToolRouteRegistry(TimeSpan? ttl = null, TimeSpan? missRefreshCooldown = null)
 {
     private readonly TimeSpan _ttl = ttl ?? TimeSpan.FromMinutes(5);
-    private readonly ConcurrentDictionary<string, McpBackendTarget> _routes = new(StringComparer.Ordinal);
+    private readonly TimeSpan _missRefreshCooldown = missRefreshCooldown ?? TimeSpan.FromSeconds(15);
+    private IReadOnlyDictionary<string, McpBackendTarget> _routes = new Dictionary<string, McpBackendTarget>(StringComparer.Ordinal);
     private long _lastRefreshTicks;
 
     public bool IsStale(DateTimeOffset now)
     {
         var last = Interlocked.Read(ref _lastRefreshTicks);
         return last == 0 || (now.UtcTicks - last) > _ttl.Ticks;
+    }
+
+    public bool CanRefreshOnMiss(DateTimeOffset now)
+    {
+        var last = Interlocked.Read(ref _lastRefreshTicks);
+        return last == 0 || (now.UtcTicks - last) >= _missRefreshCooldown.Ticks;
     }
 
     public bool TryGetRoute(string toolName, DateTimeOffset now, out McpBackendTarget? backend)
@@ -47,7 +53,8 @@ public sealed class McpToolRouteRegistry(TimeSpan? ttl = null)
             return false;
         }
 
-        return _routes.TryGetValue(toolName, out backend);
+        var snapshot = Volatile.Read(ref _routes);
+        return snapshot.TryGetValue(toolName, out backend);
     }
 
     public void UpdateRoutes(IEnumerable<(string ToolName, McpBackendTarget Backend)> discovered, DateTimeOffset now)
@@ -58,12 +65,7 @@ public sealed class McpToolRouteRegistry(TimeSpan? ttl = null)
             fresh[toolName] = backend;
         }
 
-        _routes.Clear();
-        foreach (var kv in fresh)
-        {
-            _routes[kv.Key] = kv.Value;
-        }
-
+        Volatile.Write(ref _routes, fresh);
         Interlocked.Exchange(ref _lastRefreshTicks, now.UtcTicks);
     }
 }
@@ -109,8 +111,13 @@ public sealed class McpFederationRouter(
         var now = DateTimeOffset.UtcNow;
         if (!routeRegistry.TryGetRoute(request.Name, now, out var backend) || backend is null)
         {
-            await ListToolsAsync(cancellationToken);
-            if (!routeRegistry.TryGetRoute(request.Name, DateTimeOffset.UtcNow, out backend) || backend is null)
+            if (routeRegistry.IsStale(now) || routeRegistry.CanRefreshOnMiss(now))
+            {
+                await ListToolsAsync(cancellationToken);
+                routeRegistry.TryGetRoute(request.Name, DateTimeOffset.UtcNow, out backend);
+            }
+
+            if (backend is null)
             {
                 return McpResponseFormatter.ToErrorCallToolResult(DomainError.NotFound(
                     "TOOL_NOT_FOUND",

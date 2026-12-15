@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using BuildingBlocks.Application.Abstractions;
@@ -90,7 +91,10 @@ public sealed class RabbitMqConsumerBackgroundService<TDbContext>(
                 var consumer = new AsyncEventingBasicConsumer(channel);
                 consumer.ReceivedAsync += async (sender, args) =>
                 {
-                    var messageKey = args.BasicProperties.MessageId ?? $"delivery:{args.DeliveryTag}";
+                    var messageKey = !string.IsNullOrWhiteSpace(args.BasicProperties.MessageId)
+                        ? args.BasicProperties.MessageId
+                        : $"sha256:{Convert.ToHexString(SHA256.HashData(args.Body.Span))}";
+
                     try
                     {
                         await HandleMessageAsync(args, stoppingToken);
@@ -102,17 +106,24 @@ public sealed class RabbitMqConsumerBackgroundService<TDbContext>(
                         var attempts = _deliveryAttempts.AddOrUpdate(messageKey, 1, static (_, c) => c + 1);
                         var isPermanentPoison = ex is JsonException || attempts >= MaxDeliveryAttempts;
 
-                        if (isPermanentPoison)
+                        try
                         {
-                            _deliveryAttempts.TryRemove(messageKey, out _);
-                            LogMessageDeadLettered(logger, consumerName, messageKey, attempts, ex);
-                            await PublishToDeadLetterQueueAsync(channel, args, ex.Message, stoppingToken);
-                            await channel.BasicAckAsync(args.DeliveryTag, multiple: false, stoppingToken);
+                            if (isPermanentPoison)
+                            {
+                                _deliveryAttempts.TryRemove(messageKey, out _);
+                                LogMessageDeadLettered(logger, consumerName, messageKey, attempts, ex);
+                                await PublishToDeadLetterQueueAsync(channel, args, ex.Message, stoppingToken);
+                                await channel.BasicAckAsync(args.DeliveryTag, multiple: false, stoppingToken);
+                            }
+                            else
+                            {
+                                LogMessageProcessingError(logger, consumerName, messageKey, ex);
+                                await channel.BasicNackAsync(args.DeliveryTag, multiple: false, requeue: true, stoppingToken);
+                            }
                         }
-                        else
+                        catch (Exception ackEx)
                         {
-                            LogMessageProcessingError(logger, consumerName, messageKey, ex);
-                            await channel.BasicNackAsync(args.DeliveryTag, multiple: false, requeue: true, stoppingToken);
+                            LogMessageProcessingError(logger, consumerName, messageKey, ackEx);
                         }
                     }
                 };
