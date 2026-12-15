@@ -233,6 +233,37 @@ public sealed class WorkspaceDomainTests
         detailResult.Error.Code.ShouldBe("FORBIDDEN");
     }
 
+    [Fact]
+    public async Task NonAdminMemberCannotDemoteAdminViaAddOrUpdate()
+    {
+        var ws = Workspace.Create("Piso", "UTC", "user-ana", "Ana", ["FINANCE"], ["Luis", "Carlos"], Now).Value;
+        var ana = ws.FindMemberByUserId("user-ana")!;
+        var luis = ws.FindMemberByAlias("Luis")!;
+        var carlos = ws.FindMemberByAlias("Carlos")!;
+
+        ws.GenerateInvite(luis.Id, ana.Id, "LUIS-1234", Now, TimeSpan.FromHours(12)).IsSuccess.ShouldBeTrue();
+        ws.ClaimInvite("LUIS-1234", "user-luis", Now.AddMinutes(1)).IsSuccess.ShouldBeTrue();
+        ws.ChangeMemberRole(luis.Id, MemberRole.Admin).IsSuccess.ShouldBeTrue();
+
+        ws.GenerateInvite(carlos.Id, ana.Id, "CARL-1234", Now, TimeSpan.FromHours(12)).IsSuccess.ShouldBeTrue();
+        ws.ClaimInvite("CARL-1234", "user-carlos", Now.AddMinutes(2)).IsSuccess.ShouldBeTrue();
+
+        var repo = new InMemoryWorkspaceRepository(ws);
+        var outbox = new FakeOutboxWriter();
+        var clock = new FixedClock(Now);
+        var memberHandler = new UpsertWorkspaceMembersHandler(repo, new StaticCurrentUser("user-carlos"), clock, outbox);
+
+        // Even with 2 active admins, a non-admin MEMBER cannot demote Ana via ADD_OR_UPDATE
+        var demoteAttempt = await memberHandler.HandleAsync(new UpsertWorkspaceMembersCommand(
+            Guid.NewGuid(),
+            ws.Id,
+            [new MemberOperationItem(MemberOperationActions.AddOrUpdate, Alias: "Ana", Role: "MEMBER")]));
+
+        demoteAttempt.IsFailure.ShouldBeTrue();
+        demoteAttempt.Error.Code.ShouldBe("FORBIDDEN");
+        ws.FindMemberById(ana.Id)!.Role.ShouldBe(MemberRole.Admin);
+    }
+
     private sealed class FixedClock(DateTimeOffset now) : IClock
     {
         public DateTimeOffset UtcNow => now;

@@ -175,6 +175,25 @@ public sealed class VoidOrCorrectEntryHandler(
                     return DomainError.Validation("Importe de liquidación de reemplazo inválido.");
                 }
 
+                var membersById = access.Members.ToDictionary(m => m.Id);
+                var fromCheck = FinanceAccessGuard.ValidateSettlementAccount(
+                    request.ReplacementSettlement.FromAccount,
+                    membersById,
+                    access.Config.Id);
+                if (fromCheck.IsFailure)
+                {
+                    return fromCheck.Error;
+                }
+
+                var toCheck = FinanceAccessGuard.ValidateSettlementAccount(
+                    request.ReplacementSettlement.ToAccount,
+                    membersById,
+                    access.Config.Id);
+                if (toCheck.IsFailure)
+                {
+                    return toCheck.Error;
+                }
+
                 var repResult = Settlement.Create(
                     access.Config.Id,
                     request.ReplacementSettlement.FromAccount,
