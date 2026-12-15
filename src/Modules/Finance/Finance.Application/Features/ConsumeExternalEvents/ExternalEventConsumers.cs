@@ -28,10 +28,6 @@ public sealed class WorkspaceCreatedConsumer(IFinanceRepository repository, IClo
                 isModuleEnabled: financeEnabled,
                 now: clock.UtcNow));
         }
-        else
-        {
-            existing.SetModuleEnabled(financeEnabled, clock.UtcNow);
-        }
 
         foreach (var member in integrationEvent.InitialMembers)
         {
@@ -49,10 +45,6 @@ public sealed class WorkspaceCreatedConsumer(IFinanceRepository repository, IClo
                     member.Role,
                     member.Status,
                     member.UserId));
-            }
-            else
-            {
-                existingMember.Update(member.Alias, member.Role, member.Status, member.UserId);
             }
         }
     }

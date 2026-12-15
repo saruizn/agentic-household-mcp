@@ -109,6 +109,8 @@ public static class SplitCalculator
         return Result.Success<IReadOnlyList<SplitShare>>(result);
     }
 
+    private const decimal MaxWeight = 1_000_000m;
+
     public static Result<IReadOnlyList<SplitShare>> CalculateByWeights(
         long totalCents,
         IReadOnlyCollection<SplitInput> participants)
@@ -118,6 +120,13 @@ public static class SplitCalculator
             return DomainError.Validation(
                 "Los pesos de reparto no pueden ser negativos.",
                 suggestedNextStep: "Proporciona pesos mayores o iguales a 0 para cada participante (ej. 60 y 40).");
+        }
+
+        if (participants.Any(p => p.WeightOrExactAmount is > MaxWeight))
+        {
+            return DomainError.Validation(
+                $"Cada peso de reparto debe ser menor o igual que {MaxWeight}.",
+                suggestedNextStep: "Usa pesos proporcionales razonables (ej. 60 y 40, o ingresos mensuales).");
         }
 
         var grouped = participants

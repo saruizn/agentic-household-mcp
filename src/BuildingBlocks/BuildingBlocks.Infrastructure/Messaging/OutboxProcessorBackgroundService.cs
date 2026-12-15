@@ -46,7 +46,8 @@ public sealed class OutboxProcessorBackgroundService<TDbContext>(
         }
     }
 
-    private const int MaxOutboxRetries = 10;
+    private const int MaxOutboxRetries = 20;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, DateTimeOffset> _nextAttemptAfterUtc = new();
 
     public async Task<int> ProcessBatchAsync(CancellationToken cancellationToken = default)
     {
@@ -69,6 +70,7 @@ public sealed class OutboxProcessorBackgroundService<TDbContext>(
         var strategy = dbContext.Database.CreateExecutionStrategy();
         return await strategy.ExecuteAsync(async () =>
         {
+            dbContext.ChangeTracker.Clear();
             await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
 
             var pending = await dbContext.OutboxMessages
@@ -81,9 +83,15 @@ public sealed class OutboxProcessorBackgroundService<TDbContext>(
                 return 0;
             }
 
+            var now = clock.UtcNow;
             var succeeded = 0;
             foreach (var message in pending)
             {
+                if (_nextAttemptAfterUtc.TryGetValue(message.Id, out var retryAfter) && retryAfter > now)
+                {
+                    continue;
+                }
+
                 try
                 {
                     await publisher.PublishAsync(
@@ -96,12 +104,15 @@ public sealed class OutboxProcessorBackgroundService<TDbContext>(
 
                     message.ProcessedAtUtc = clock.UtcNow;
                     message.LastError = null;
+                    _nextAttemptAfterUtc.TryRemove(message.Id, out _);
                     succeeded++;
                 }
                 catch (Exception ex)
                 {
                     message.RetryCount++;
                     message.LastError = ex.Message.Length > 1900 ? ex.Message[..1900] : ex.Message;
+                    var backoffSeconds = Math.Min(60, Math.Pow(2, Math.Min(message.RetryCount, 6)));
+                    _nextAttemptAfterUtc[message.Id] = clock.UtcNow.AddSeconds(backoffSeconds);
                     LogPublishFailed(logger, message.Id, message.EventType, message.RetryCount, ex);
                 }
             }

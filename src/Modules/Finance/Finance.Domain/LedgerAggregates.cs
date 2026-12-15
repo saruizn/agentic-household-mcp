@@ -464,13 +464,14 @@ public sealed class RecurringExpenseRule : AggregateRoot<Guid>
 
     public void AdvanceAfterOccurrence(DateOnly occurrenceDate, DateTimeOffset now)
     {
+        var safeInterval = Math.Clamp(Interval, 1, 3650);
         LastRunDate = occurrenceDate;
         NextRunDate = Frequency switch
         {
-            RecurrenceFrequency.Weekly => occurrenceDate.AddDays(7 * Interval),
-            RecurrenceFrequency.Monthly => occurrenceDate.AddMonths(Interval),
-            RecurrenceFrequency.Yearly => occurrenceDate.AddYears(Interval),
-            _ => occurrenceDate.AddMonths(Interval),
+            RecurrenceFrequency.Weekly => occurrenceDate.AddDays(7 * safeInterval),
+            RecurrenceFrequency.Monthly => occurrenceDate.AddMonths(safeInterval),
+            RecurrenceFrequency.Yearly => occurrenceDate.AddYears(Math.Min(safeInterval, 100)),
+            _ => occurrenceDate.AddMonths(safeInterval),
         };
         UpdatedAtUtc = now;
     }

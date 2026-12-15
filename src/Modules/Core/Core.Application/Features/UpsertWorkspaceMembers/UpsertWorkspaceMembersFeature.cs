@@ -383,6 +383,15 @@ public sealed class UpsertWorkspaceMembersHandler(
         return null;
     }
 
-    private static bool TryParseRole(string value, out MemberRole role) =>
-        Enum.TryParse(value.Trim(), ignoreCase: true, out role);
+    private static bool TryParseRole(string value, out MemberRole role)
+    {
+        var trimmed = value.Trim();
+        if (int.TryParse(trimmed, out _))
+        {
+            role = default;
+            return false;
+        }
+
+        return Enum.TryParse(trimmed, ignoreCase: true, out role) && Enum.IsDefined(role);
+    }
 }

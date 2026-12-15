@@ -141,13 +141,25 @@ public sealed class Workspace : AggregateRoot<Guid>
                     suggestedNextStep: "Usa un alias distinto para un nuevo participante o conserva el miembro archivado solo para historial/liquidación.");
             }
 
-            if (role == MemberRole.Member && existing.Role == MemberRole.Admin && CountActiveAdmins() <= 1)
+            if (role.HasValue && role.Value != MemberRole.Admin && existing.Role == MemberRole.Admin)
             {
-                return DomainError.Conflict(
-                    "LAST_ADMIN_PROTECTED",
-                    $"No se puede degradar a '{existing.Alias}' porque es el único ADMIN activo del espacio.",
-                    currentContext: $"ActiveAdmins=1, TargetMemberId={existing.Id}",
-                    suggestedNextStep: "Promueve primero a otro miembro activo a ADMIN antes de cambiar el rol.");
+                if (CountActiveAdmins() <= 1)
+                {
+                    return DomainError.Conflict(
+                        "LAST_ADMIN_PROTECTED",
+                        $"No se puede degradar a '{existing.Alias}' porque es el único ADMIN activo del espacio.",
+                        currentContext: $"ActiveAdmins=1, TargetMemberId={existing.Id}",
+                        suggestedNextStep: "Promueve primero a otro miembro activo a ADMIN antes de cambiar el rol.");
+                }
+
+                if (existing.Status == MemberStatus.Linked && CountLinkedAdmins() <= 1)
+                {
+                    return DomainError.Conflict(
+                        "LAST_LINKED_ADMIN_PROTECTED",
+                        $"No se puede degradar a '{existing.Alias}' porque es el único ADMIN vinculado a una cuenta real.",
+                        currentContext: $"LinkedAdmins=1, TargetMemberId={existing.Id}",
+                        suggestedNextStep: "Promueve primero a otro miembro LINKED a ADMIN antes de cambiar el rol.");
+                }
             }
 
             existing.UpdateDetails(alias, role);
@@ -186,13 +198,25 @@ public sealed class Workspace : AggregateRoot<Guid>
                 suggestedNextStep: "Solo se pueden modificar roles de miembros activos (LINKED o MANAGED).");
         }
 
-        if (member.Role == MemberRole.Admin && newRole == MemberRole.Member && CountActiveAdmins() <= 1)
+        if (member.Role == MemberRole.Admin && newRole != MemberRole.Admin)
         {
-            return DomainError.Conflict(
-                "LAST_ADMIN_PROTECTED",
-                $"No se puede degradar a '{member.Alias}' porque es el único ADMIN activo del espacio.",
-                currentContext: $"ActiveAdmins=1, WorkspaceId={Id}",
-                suggestedNextStep: "Promueve primero a otro miembro activo a ADMIN.");
+            if (CountActiveAdmins() <= 1)
+            {
+                return DomainError.Conflict(
+                    "LAST_ADMIN_PROTECTED",
+                    $"No se puede degradar a '{member.Alias}' porque es el único ADMIN activo del espacio.",
+                    currentContext: $"ActiveAdmins=1, WorkspaceId={Id}",
+                    suggestedNextStep: "Promueve primero a otro miembro activo a ADMIN.");
+            }
+
+            if (member.Status == MemberStatus.Linked && CountLinkedAdmins() <= 1)
+            {
+                return DomainError.Conflict(
+                    "LAST_LINKED_ADMIN_PROTECTED",
+                    $"No se puede degradar a '{member.Alias}' porque es el único ADMIN vinculado a una cuenta real.",
+                    currentContext: $"LinkedAdmins=1, WorkspaceId={Id}",
+                    suggestedNextStep: "Promueve primero a otro miembro LINKED a ADMIN.");
+            }
         }
 
         member.SetRole(newRole);
@@ -233,6 +257,11 @@ public sealed class Workspace : AggregateRoot<Guid>
         }
 
         member.UnlinkUser();
+        foreach (var invite in _invites.Where(i => i.MemberId == member.Id && !i.IsClaimed))
+        {
+            invite.Revoke();
+        }
+
         return member;
     }
 

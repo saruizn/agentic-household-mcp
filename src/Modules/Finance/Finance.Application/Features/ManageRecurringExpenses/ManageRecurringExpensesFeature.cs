@@ -134,11 +134,19 @@ public sealed class ManageRecurringExpensesHandler(
                         suggestedNextStep: "Proporciona la plantilla completa del gasto recurrente.");
                 }
 
-                if (!Enum.TryParse<RecurrenceFrequency>(request.Frequency.Trim(), ignoreCase: true, out var frequency))
+                if (!TryParseFrequency(request.Frequency, out var frequency))
                 {
                     return DomainError.Validation(
                         $"Frecuencia '{request.Frequency}' no válida.",
                         suggestedNextStep: "Usa WEEKLY, MONTHLY o YEARLY.");
+                }
+
+                var createInterval = request.Interval ?? 1;
+                if (createInterval is < 1 or > 3650)
+                {
+                    return DomainError.Validation(
+                        "El intervalo de recurrencia debe estar entre 1 y 3650.",
+                        suggestedNextStep: "Usa un entero positivo razonable (ej. 1 para cada mes o 2 para cada dos semanas).");
                 }
 
                 // Dry-run validation against current workspace members and split rules
@@ -169,7 +177,7 @@ public sealed class ManageRecurringExpensesHandler(
                     request.Title,
                     request.Category,
                     frequency,
-                    request.Interval ?? 1,
+                    createInterval,
                     nextRun,
                     templateJson,
                     string.Join(',', referencedMembers),
@@ -205,11 +213,25 @@ public sealed class ManageRecurringExpensesHandler(
                 var existingTemplate = JsonSerializer.Deserialize<RecurringTemplatePayload>(rule.TemplatePayloadJson, JsonOptions)!;
                 var newTitle = string.IsNullOrWhiteSpace(request.Title) ? rule.Title : request.Title;
                 var newCategory = request.Category ?? rule.Category;
-                var newFrequency = !string.IsNullOrWhiteSpace(request.Frequency) &&
-                                   Enum.TryParse<RecurrenceFrequency>(request.Frequency.Trim(), ignoreCase: true, out var parsedFreq)
-                    ? parsedFreq
-                    : rule.Frequency;
+                var newFrequency = rule.Frequency;
+                if (!string.IsNullOrWhiteSpace(request.Frequency))
+                {
+                    if (!TryParseFrequency(request.Frequency, out newFrequency))
+                    {
+                        return DomainError.Validation(
+                            $"Frecuencia '{request.Frequency}' no válida.",
+                            suggestedNextStep: "Usa WEEKLY, MONTHLY o YEARLY.");
+                    }
+                }
+
                 var newInterval = request.Interval ?? rule.Interval;
+                if (newInterval is < 1 or > 3650)
+                {
+                    return DomainError.Validation(
+                        "El intervalo de recurrencia debe estar entre 1 y 3650.",
+                        suggestedNextStep: "Usa un entero positivo razonable (ej. 1 o 2).");
+                }
+
                 var newNextRun = request.NextRunDate ?? rule.NextRunDate;
                 var newPayers = request.Payers ?? existingTemplate.Payers;
                 var newLines = request.Lines ?? existingTemplate.Lines;
@@ -395,6 +417,18 @@ public sealed class ManageRecurringExpensesHandler(
         }
 
         return ids;
+    }
+
+    private static bool TryParseFrequency(string value, out RecurrenceFrequency frequency)
+    {
+        var trimmed = value.Trim();
+        if (int.TryParse(trimmed, out _))
+        {
+            frequency = default;
+            return false;
+        }
+
+        return Enum.TryParse(trimmed, ignoreCase: true, out frequency) && Enum.IsDefined(frequency);
     }
 
     private static RecurringRuleDto ToDto(RecurringExpenseRule rule) =>

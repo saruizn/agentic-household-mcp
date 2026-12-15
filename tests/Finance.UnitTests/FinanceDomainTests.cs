@@ -2,6 +2,7 @@ using BuildingBlocks.Application.Abstractions;
 using BuildingBlocks.Contracts;
 using BuildingBlocks.Domain;
 using Finance.Application.Abstractions;
+using Finance.Application.Features.ConfigureWorkspace;
 using Finance.Application.Features.ConsumeExternalEvents;
 using Finance.Application.Features.RecordExpense;
 using Finance.Application.Features.VoidOrCorrectEntry;
@@ -439,6 +440,89 @@ public sealed class FinanceDomainTests
 
         result.IsFailure.ShouldBeTrue();
         result.Error.Code.ShouldBe("VALIDATION_ERROR");
+    }
+
+    [Fact]
+    public void SplitCalculatorByWeightsShouldRejectOversizedWeightsWithoutOverflow()
+    {
+        var ana = Guid.NewGuid();
+        var luis = Guid.NewGuid();
+
+        var result = SplitCalculator.CalculateByWeights(
+            10_000,
+            [new SplitInput(ana, 10_000_000m), new SplitInput(luis, 1m)]);
+
+        result.IsFailure.ShouldBeTrue();
+        result.Error.Code.ShouldBe("VALIDATION_ERROR");
+    }
+
+    [Fact]
+    public void DebtSimplifierShouldPreserveZeroSumWhenMemberPaysForSharedPoolLine()
+    {
+        var wsId = Guid.NewGuid();
+        var ana = Guid.NewGuid();
+
+        var expense = Expense.Create(
+            wsId,
+            "Compra para bote",
+            "Hogar",
+            "EUR",
+            Now,
+            ana,
+            [(FinanceAccounts.ForMember(ana), 4000)],
+            [("Suministros comunes", 4000, LineSplitMode.SharedPool, [])],
+            null,
+            null,
+            Now).Value;
+
+        var snapshot = DebtSimplifier.ComputeWorkspaceBalances([expense], []);
+
+        snapshot.MemberNetBalancesCents.Values.Sum().ShouldBe(0);
+        snapshot.SuggestedTransfers.Count.ShouldBe(1);
+        snapshot.SuggestedTransfers.Single().FromAccount.ShouldBe(FinanceAccounts.SharedPool);
+        snapshot.SuggestedTransfers.Single().ToAccount.ShouldBe(FinanceAccounts.ForMember(ana));
+        snapshot.SuggestedTransfers.Single().AmountCents.ShouldBe(4000);
+    }
+
+    [Fact]
+    public void DebtSimplifierShouldPreserveZeroSumForMixedSharedPoolAndMemberPayers()
+    {
+        var wsId = Guid.NewGuid();
+        var ana = Guid.NewGuid();
+        var luis = Guid.NewGuid();
+
+        // SHARED_POOL pays 60 EUR + Ana pays 40 EUR for a 100 EUR line split 50/50 between Ana and Luis.
+        var expense = Expense.Create(
+            wsId,
+            "Cena mixta",
+            "Restaurantes",
+            "EUR",
+            Now,
+            ana,
+            [(FinanceAccounts.SharedPool, 6000), (FinanceAccounts.ForMember(ana), 4000)],
+            [("Cena", 10000, LineSplitMode.Equal, SplitCalculator.CalculateEqual(10000, [ana, luis]).Value)],
+            null,
+            null,
+            Now).Value;
+
+        var snapshot = DebtSimplifier.ComputeWorkspaceBalances([expense], []);
+
+        snapshot.SharedPoolBalanceCents.ShouldBe(-6000);
+        snapshot.MemberNetBalancesCents.Values.Sum().ShouldBe(0);
+        snapshot.SuggestedTransfers.Where(t => t.ToAccount == FinanceAccounts.SharedPool).Sum(t => t.AmountCents).ShouldBe(6000);
+    }
+
+    [Fact]
+    public void ConfigureFinanceWorkspaceValidatorShouldRejectNumericSplitRule()
+    {
+        var validator = new ConfigureFinanceWorkspaceValidator();
+        var result = validator.Validate(new ConfigureFinanceWorkspaceCommand(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            "EUR",
+            "99"));
+
+        result.IsValid.ShouldBeFalse();
     }
 
     private sealed class FakeCurrentUser(string userId) : ICurrentUser

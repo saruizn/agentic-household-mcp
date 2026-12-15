@@ -54,6 +54,30 @@ public sealed class VoidOrCorrectEntryValidator : AbstractValidator<VoidOrCorrec
         RuleFor(x => x)
             .Must(x => !(x.ReplacementExpense is not null && x.ReplacementSettlement is not null))
             .WithMessage("Solo puedes indicar replacementExpense o replacementSettlement, no ambos a la vez.");
+
+        When(x => x.ReplacementExpense is not null, () =>
+        {
+            RuleFor(x => x.ReplacementExpense!.Title).NotEmpty().MaximumLength(200);
+            RuleFor(x => x.ReplacementExpense!.Payers).NotNull().NotEmpty();
+            RuleFor(x => x.ReplacementExpense!.Lines).NotNull().NotEmpty();
+            RuleForEach(x => x.ReplacementExpense!.Lines!).ChildRules(line =>
+            {
+                line.RuleFor(l => l.Description).NotEmpty().MaximumLength(200);
+                line.RuleFor(l => l.Amount).GreaterThan(0m).LessThanOrEqualTo(1_000_000_000m);
+            });
+            RuleForEach(x => x.ReplacementExpense!.Payers!).ChildRules(payer =>
+            {
+                payer.RuleFor(p => p.Account).NotEmpty();
+                payer.RuleFor(p => p.Amount).GreaterThan(0m).LessThanOrEqualTo(1_000_000_000m);
+            });
+        });
+
+        When(x => x.ReplacementSettlement is not null, () =>
+        {
+            RuleFor(x => x.ReplacementSettlement!.FromAccount).NotEmpty();
+            RuleFor(x => x.ReplacementSettlement!.ToAccount).NotEmpty();
+            RuleFor(x => x.ReplacementSettlement!.Amount).GreaterThan(0m).LessThanOrEqualTo(1_000_000_000m);
+        });
     }
 }
 

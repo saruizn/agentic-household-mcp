@@ -43,8 +43,30 @@ public sealed class ConfigureFinanceWorkspaceValidator : AbstractValidator<Confi
             .WithMessage("currency debe ser un código ISO-4217 de 3 letras ASCII (por ejemplo EUR, USD, GBP).");
         RuleFor(x => x.DefaultSplitRule)
             .NotEmpty()
-            .Must(r => Enum.TryParse<DefaultSplitRuleType>(r.Trim(), ignoreCase: true, out _))
+            .Must(IsValidSplitRuleType)
             .WithMessage("defaultSplitRule debe ser EQUAL o WEIGHTS.");
+        When(x => x.DefaultWeights is not null, () =>
+        {
+            RuleForEach(x => x.DefaultWeights!).ChildRules(weight =>
+            {
+                weight.RuleFor(w => w.Weight)
+                    .GreaterThan(0m)
+                    .LessThanOrEqualTo(1_000_000m);
+            });
+        });
+    }
+
+    private static bool IsValidSplitRuleType(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        var trimmed = value.Trim();
+        return !int.TryParse(trimmed, out _) &&
+               Enum.TryParse<DefaultSplitRuleType>(trimmed, ignoreCase: true, out var parsed) &&
+               Enum.IsDefined(parsed);
     }
 
     private static bool IsValidIso4217Currency(string? currency)
