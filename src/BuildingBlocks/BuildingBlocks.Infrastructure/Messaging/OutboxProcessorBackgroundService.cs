@@ -46,6 +46,8 @@ public sealed class OutboxProcessorBackgroundService<TDbContext>(
         }
     }
 
+    private const int MaxOutboxRetries = 10;
+
     public async Task<int> ProcessBatchAsync(CancellationToken cancellationToken = default)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
@@ -59,9 +61,9 @@ public sealed class OutboxProcessorBackgroundService<TDbContext>(
 
         var sql =
             $"SELECT * FROM \"{schema}\".\"{table}\" " +
-            "WHERE \"ProcessedAtUtc\" IS NULL " +
+            "WHERE \"ProcessedAtUtc\" IS NULL AND \"RetryCount\" < {0} " +
             "ORDER BY \"OccurredAtUtc\" " +
-            "LIMIT {0} " +
+            "LIMIT {1} " +
             "FOR UPDATE SKIP LOCKED";
 
         var strategy = dbContext.Database.CreateExecutionStrategy();
@@ -70,7 +72,7 @@ public sealed class OutboxProcessorBackgroundService<TDbContext>(
             await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
 
             var pending = await dbContext.OutboxMessages
-                .FromSqlRaw(sql, options.Value.OutboxBatchSize)
+                .FromSqlRaw(sql, MaxOutboxRetries, options.Value.OutboxBatchSize)
                 .ToListAsync(cancellationToken);
 
             if (pending.Count == 0)

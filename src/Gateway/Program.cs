@@ -146,8 +146,9 @@ app.MapMcp("/mcp")
     .RequireAuthorization()
     .RequireRateLimiting("gateway-default");
 
-// Dev / Ephemeral Preview token issuer for Playground human testing (disabled by default in Production)
-if (app.Configuration.GetValue("Playground:EnableDevTokens", app.Environment.IsDevelopment()))
+// Dev / Ephemeral Preview token issuer for Playground human testing (strictly forbidden in Production)
+if (!app.Environment.IsProduction() &&
+    app.Configuration.GetValue("Playground:EnableDevTokens", app.Environment.IsDevelopment()))
 {
     app.MapPost("/dev/token", (DevTokenRequest request, IOptions<JwtAuthOptions> jwtOptions) =>
     {
@@ -169,7 +170,9 @@ if (app.Configuration.GetValue("Playground:EnableDevTokens", app.Environment.IsD
             userId = request.UserId.Trim(),
             displayName = request.DisplayName ?? request.UserId.Trim(),
         });
-    }).AllowAnonymous();
+    })
+    .AllowAnonymous()
+    .RequireRateLimiting("gateway-default");
 }
 
 // YARP reverse proxy for /api/core/* and /api/finance/*

@@ -102,15 +102,7 @@ public sealed class EfIdempotencyStore<TDbContext>(TDbContext dbContext, IClock 
             CreatedAtUtc = clock.UtcNow,
         });
 
-        try
-        {
-            await dbContext.SaveChangesAsync(cancellationToken);
-        }
-        catch (DbUpdateException)
-        {
-            // Concurrent request with identical idempotency key already won the unique constraint.
-            dbContext.ChangeTracker.Clear();
-        }
+        await dbContext.SaveChangesAsync(cancellationToken);
     }
 }
 

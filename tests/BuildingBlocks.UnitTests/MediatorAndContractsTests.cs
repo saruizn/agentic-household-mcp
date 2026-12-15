@@ -403,6 +403,58 @@ public sealed class MediatorAndContractsTests
                 prod));
     }
 
+    [Fact]
+    public async Task IdempotencyBehaviorShouldReplayWinnerAfterConcurrentSaveCollision()
+    {
+        var services = new ServiceCollection();
+        var counter = new ExecutionCounter();
+        var uow = new FakeUnitOfWork();
+        var store = new RacingCollisionIdempotencyStore("""{"echo":"WINNER","executionCount":1}""");
+
+        services.AddLogging();
+        services.AddSingleton(counter);
+        services.AddSingleton<ICurrentUser>(new FakeCurrentUser());
+        services.AddSingleton<IIdempotencyStore>(store);
+        services.AddSingleton<IUnitOfWork>(uow);
+        services.AddBuildingBlocksApplication(typeof(MediatorAndContractsTests).Assembly);
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+
+        var result = await sender.SendAsync(new SampleCommand(Guid.NewGuid(), Guid.NewGuid(), "concurrent"));
+
+        result.IsSuccess.ShouldBeTrue();
+        result.Value.Echo.ShouldBe("WINNER");
+        result.Value.ExecutionCount.ShouldBe(1);
+        uow.TransactionCount.ShouldBe(1);
+    }
+
+    private sealed class RacingCollisionIdempotencyStore(string winnerJson) : IIdempotencyStore
+    {
+        private bool _collisionOccurred;
+
+        public Task<string?> TryGetResponseJsonAsync(
+            Guid idempotencyKey,
+            string requestName,
+            string actorUserId,
+            Guid? workspaceId,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult<string?>(_collisionOccurred ? winnerJson : null);
+
+        public Task SaveResponseJsonAsync(
+            Guid idempotencyKey,
+            string requestName,
+            string actorUserId,
+            Guid? workspaceId,
+            string responseJson,
+            CancellationToken cancellationToken = default)
+        {
+            _collisionOccurred = true;
+            throw new InvalidOperationException("Simulated 23505 unique constraint violation");
+        }
+    }
+
     private sealed class FakeHostEnvironment(string environmentName) : Microsoft.Extensions.Hosting.IHostEnvironment
     {
         public string EnvironmentName { get; set; } = environmentName;
