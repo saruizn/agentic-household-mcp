@@ -91,17 +91,17 @@ Manages single-currency rules (ISO-4217), default split weights (`EQUAL`/`WEIGHT
 This repository is monitored and evaluated by the companion repo-agnostic control plane **[`saruizn/agentic-ops-harness`](https://github.com/saruizn/agentic-ops-harness)**:
 
 1. **Detected by MCP Usage Simulator:** [Issue #1](https://github.com/saruizn/agentic-household-mcp/issues/1) — flagged non-ISO currency input edge case (`"€€€"`, `"123"`, `" eur "`) in `configure_finance_workspace` (`from-sentinel`, `mcp-ux`).
-2. **Human approval (`ai-fix`) → Sandboxed TDD PR:** [PR #2](https://github.com/saruizn/agentic-household-mcp/pull/2) — added 10 regression unit tests + ISO-4217 validation with self-correcting error guidance, verified by Policy Gate (0 protected paths touched) and left open for human review (*zero auto-merge*).
+2. **Human approval (`ai-fix`) → Sandboxed TDD PR:** [PR #2](https://github.com/saruizn/agentic-household-mcp/pull/2) — added 10 regression unit tests + ISO-4217 validation with self-correcting error guidance, verified by Policy Gate (0 protected paths touched) and merged after human review (*zero auto-merge*).
 
 ---
 
 ## Testing Strategy & Living Regression Ledger
 
-Strict compilation (`TreatWarningsAsErrors=true`, `Nullable=enable`, `AnalysisLevel=latest-recommended`) backed by a **53-test** 4-tier automated pyramid on `main` (continuously grown from live LLM evaluations — see the **[Testing & Agentic Evaluation Ledger](docs/testing-evolution.md)**):
+Strict compilation (`TreatWarningsAsErrors=true`, `Nullable=enable`, `AnalysisLevel=latest-recommended`) backed by a **63-test** 4-tier automated pyramid on `main` (continuously grown from live LLM evaluations — see the **[Testing & Agentic Evaluation Ledger](docs/testing-evolution.md)**):
 
 | Tier | Filter | Tests on `main` | Stack | Coverage |
 |---|---|---:|---|---|
-| **1. Unit** | `Category=Unit` | **32** *(+10 in PR #2)* | xUnit + Shouldly | Domain invariants, RBAC guards, *largest remainder* rounding, state machines, validators, JWT security guards, atomic actor-scoped idempotency & collision recovery, mediator behaviors. |
+| **1. Unit** | `Category=Unit` | **42** | xUnit + Shouldly | Domain invariants, RBAC guards, ISO-4217 validation, *largest remainder* rounding, state machines, validators, JWT security guards, atomic actor-scoped idempotency & collision recovery, mediator behaviors. |
 | **2. Architecture** | `Category=Architecture` | **7** | `NetArchTest` | Zero infra deps in `*.Domain`, zero EF Core in `*.Application`, zero cross-module references. |
 | **3. Integration** | `Category=Integration` | **6** | `Testcontainers` + `WebApplicationFactory` | Real PostgreSQL migrations, `Outbox → RabbitMQ → Inbox` delivery, idempotency replay. |
 | **4. End-to-End MCP** | `Category=E2E` | **8** | Multi-host + `McpClient` + JWT | Full `Gateway /mcp` contract across all 14 Core & Finance use cases + negative/RBAC paths. |
