@@ -376,6 +376,57 @@ public sealed class FinanceDomainTests
         repo.Settlements.Count.ShouldBe(1);
     }
 
+    [Fact]
+    public async Task MemberAddedConsumerShouldNotOverwriteNewerProjection()
+    {
+        var wsId = Guid.NewGuid();
+        var ana = Guid.NewGuid();
+        var luis = Guid.NewGuid();
+        var martaId = Guid.NewGuid();
+        var repo = new InMemoryFinanceRepository(wsId, ana, luis);
+
+        // Simulate out-of-order delivery: MemberUpdated ("márta") arrives before MemberAdded ("Marta")
+        var updatedConsumer = new MemberUpdatedConsumer(repo);
+        await updatedConsumer.HandleAsync(new MemberUpdatedIntegrationEvent(
+            Guid.NewGuid(),
+            Now,
+            wsId,
+            martaId,
+            "márta",
+            "MEMBER",
+            "MANAGED",
+            null));
+
+        var addedConsumer = new MemberAddedConsumer(repo);
+        await addedConsumer.HandleAsync(new MemberAddedIntegrationEvent(
+            Guid.NewGuid(),
+            Now,
+            wsId,
+            martaId,
+            "Marta",
+            "MEMBER",
+            "MANAGED",
+            null));
+
+        var projection = await repo.GetMemberByIdAsync(wsId, martaId);
+        projection.ShouldNotBeNull();
+        projection.Alias.ShouldBe("márta");
+    }
+
+    [Theory]
+    [InlineData("ÁÉÍ")]
+    [InlineData("ΩΩΩ")]
+    [InlineData("123")]
+    public void FinanceWorkspaceConfigShouldRejectNonAsciiCurrencyLetters(string invalidCurrency)
+    {
+        var config = new FinanceWorkspaceConfig(Guid.NewGuid(), "Casa", "EUR", true, Now);
+
+        var result = config.Configure(invalidCurrency, DefaultSplitRuleType.Equal, null, hasLedgerEntries: false, Now);
+
+        result.IsFailure.ShouldBeTrue();
+        result.Error.Code.ShouldBe("VALIDATION_ERROR");
+    }
+
     private sealed class FakeCurrentUser(string userId) : ICurrentUser
     {
         public bool IsAuthenticated => true;

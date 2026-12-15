@@ -36,108 +36,112 @@ public sealed class GetFinanceSummaryHandler(
     ICurrentUser currentUser)
     : IRequestHandler<GetFinanceSummaryQuery, Result<FinanceSummaryResponse>>
 {
-    public async Task<Result<FinanceSummaryResponse>> HandleAsync(
+    public Task<Result<FinanceSummaryResponse>> HandleAsync(
         GetFinanceSummaryQuery request,
-        CancellationToken cancellationToken = default)
-    {
-        var accessResult = await FinanceAccessGuard.ValidateAccessAsync(
-            repository,
-            currentUser,
-            request.WorkspaceId,
-            cancellationToken);
-
-        if (accessResult.IsFailure)
+        CancellationToken cancellationToken = default) =>
+        repository.ExecuteInReadSnapshotAsync<Result<FinanceSummaryResponse>>(async ct =>
         {
-            return accessResult.Error;
-        }
+            var accessResult = await FinanceAccessGuard.ValidateAccessAsync(
+                repository,
+                currentUser,
+                request.WorkspaceId,
+                ct);
 
-        var access = accessResult.Value;
-        var membersById = access.Members.ToDictionary(m => m.Id);
-        var expenses = await repository.GetExpensesAsync(request.WorkspaceId, cancellationToken);
-        var settlements = await repository.GetSettlementsAsync(request.WorkspaceId, cancellationToken);
-        var recurringRules = await repository.GetRecurringRulesAsync(request.WorkspaceId, cancellationToken);
+            if (accessResult.IsFailure)
+            {
+                return Result.Failure<FinanceSummaryResponse>(accessResult.Error);
+            }
 
-        var snapshot = DebtSimplifier.ComputeWorkspaceBalances(expenses, settlements);
-        var alerts = new List<string>();
+            var access = accessResult.Value;
+            var membersById = access.Members.ToDictionary(m => m.Id);
+            var expenses = await repository.GetExpensesAsync(request.WorkspaceId, ct);
+            var settlements = await repository.GetSettlementsAsync(request.WorkspaceId, ct);
+            var recurringRules = await repository.GetRecurringRulesAsync(request.WorkspaceId, ct);
 
-        if (snapshot.SharedPoolBalanceCents < 0)
-        {
-            alerts.Add(
-                $"La cuenta común (SHARED_POOL) tiene saldo negativo ({MoneyMath.Format(snapshot.SharedPoolBalanceCents, access.Config.Currency)}).");
-        }
+            var snapshot = DebtSimplifier.ComputeWorkspaceBalances(expenses, settlements);
+            var alerts = new List<string>();
 
-        foreach (var archived in access.Members.Where(m => m.IsArchived))
-        {
-            var bal = snapshot.MemberNetBalancesCents.GetValueOrDefault(archived.Id);
-            if (bal != 0)
+            if (snapshot.SharedPoolBalanceCents < 0)
             {
                 alerts.Add(
-                    $"Miembro archivado '{archived.Alias}' conserva saldo pendiente ({MoneyMath.Format(bal, access.Config.Currency)}). Se puede liquidar con record_settlement.");
+                    $"La cuenta común (SHARED_POOL) tiene saldo negativo ({MoneyMath.Format(snapshot.SharedPoolBalanceCents, access.Config.Currency)}).");
             }
-        }
 
-        if (access.Config.DefaultSplitRule == DefaultSplitRuleType.Weights)
-        {
-            var weightMap = access.Config.GetWeightsMap();
-            var unweighted = access.Members
-                .Where(m => !m.IsArchived && (!weightMap.TryGetValue(m.Id, out var w) || w <= 0m))
-                .Select(m => m.Alias)
-                .ToList();
-
-            if (unweighted.Count > 0)
+            foreach (var archived in access.Members.Where(m => m.IsArchived))
             {
-                alerts.Add(
-                    $"Miembros activos sin peso configurado en la regla WEIGHTS: {string.Join(", ", unweighted)}.");
+                var bal = snapshot.MemberNetBalancesCents.GetValueOrDefault(archived.Id);
+                if (bal != 0)
+                {
+                    alerts.Add(
+                        $"Miembro archivado '{archived.Alias}' conserva saldo pendiente ({MoneyMath.Format(bal, access.Config.Currency)}). Se puede liquidar con record_settlement.");
+                }
             }
-        }
 
-        foreach (var paused in recurringRules.Where(r => r.Status == RecurringRuleStatus.AutoPausedMemberArchived))
-        {
-            alerts.Add(
-                $"Regla recurrente '{paused.Title}' (ruleId={paused.Id}) auto-pausada porque un participante fue archivado.");
-        }
+            if (access.Config.DefaultSplitRule == DefaultSplitRuleType.Weights)
+            {
+                var weightMap = access.Config.GetWeightsMap();
+                var unweighted = access.Members
+                    .Where(m => !m.IsArchived && (!weightMap.TryGetValue(m.Id, out var w) || w <= 0m))
+                    .Select(m => m.Alias)
+                    .ToList();
 
-        var memberBalances = access.Members
-            .Where(m => !m.IsArchived ||
-                        snapshot.MemberNetBalancesCents.GetValueOrDefault(m.Id) != 0 ||
-                        snapshot.PoolContributionsByMemberCents.GetValueOrDefault(m.Id) != 0)
-            .OrderBy(m => m.IsArchived ? 1 : 0)
-            .ThenBy(m => m.Alias, StringComparer.OrdinalIgnoreCase)
-            .Select(m => new MemberBalanceDetailDto(
-                m.Id,
-                m.Alias,
-                m.Status,
-                MoneyMath.FromCents(snapshot.MemberNetBalancesCents.GetValueOrDefault(m.Id)),
-                MoneyMath.FromCents(snapshot.PoolContributionsByMemberCents.GetValueOrDefault(m.Id))))
-            .ToArray();
+                if (unweighted.Count > 0)
+                {
+                    alerts.Add(
+                        $"Miembros activos sin peso configurado en la regla WEIGHTS: {string.Join(", ", unweighted)}.");
+                }
+            }
 
-        var defaultWeights = access.Config.DefaultWeights
-            .Select(w => new DefaultWeightDto(
-                w.MemberId,
-                membersById.TryGetValue(w.MemberId, out var m) ? m.Alias : w.MemberId.ToString(),
-                w.Weight))
-            .ToArray();
+            foreach (var paused in recurringRules.Where(r => r.Status == RecurringRuleStatus.AutoPausedMemberArchived))
+            {
+                var detail = string.IsNullOrWhiteSpace(paused.PauseReason)
+                    ? "porque un participante fue archivado."
+                    : $"({paused.PauseReason})";
+                alerts.Add(
+                    $"Regla recurrente '{paused.Title}' (ruleId={paused.Id}) auto-pausada {detail}");
+            }
 
-        var suggestedPlan = snapshot.SuggestedTransfers
-            .Select(t => new SuggestedTransferDto(
-                t.FromAccount,
-                FinanceAccessGuard.ResolveAccountLabel(t.FromAccount, membersById),
-                t.ToAccount,
-                FinanceAccessGuard.ResolveAccountLabel(t.ToAccount, membersById),
-                MoneyMath.FromCents(t.AmountCents)))
-            .ToArray();
+            var memberBalances = access.Members
+                .Where(m => !m.IsArchived ||
+                            snapshot.MemberNetBalancesCents.GetValueOrDefault(m.Id) != 0 ||
+                            snapshot.PoolContributionsByMemberCents.GetValueOrDefault(m.Id) != 0)
+                .OrderBy(m => m.IsArchived ? 1 : 0)
+                .ThenBy(m => m.Alias, StringComparer.OrdinalIgnoreCase)
+                .Select(m => new MemberBalanceDetailDto(
+                    m.Id,
+                    m.Alias,
+                    m.Status,
+                    MoneyMath.FromCents(snapshot.MemberNetBalancesCents.GetValueOrDefault(m.Id)),
+                    MoneyMath.FromCents(snapshot.PoolContributionsByMemberCents.GetValueOrDefault(m.Id))))
+                .ToArray();
 
-        return new FinanceSummaryResponse(
-            access.Config.Id,
-            access.Config.WorkspaceName,
-            access.Config.Currency,
-            access.Config.DefaultSplitRule.ToString().ToUpperInvariant(),
-            defaultWeights,
-            MoneyMath.FromCents(snapshot.SharedPoolBalanceCents),
-            memberBalances,
-            suggestedPlan,
-            alerts);
-    }
+            var defaultWeights = access.Config.DefaultWeights
+                .Select(w => new DefaultWeightDto(
+                    w.MemberId,
+                    membersById.TryGetValue(w.MemberId, out var m) ? m.Alias : w.MemberId.ToString(),
+                    w.Weight))
+                .ToArray();
+
+            var suggestedPlan = snapshot.SuggestedTransfers
+                .Select(t => new SuggestedTransferDto(
+                    t.FromAccount,
+                    FinanceAccessGuard.ResolveAccountLabel(t.FromAccount, membersById),
+                    t.ToAccount,
+                    FinanceAccessGuard.ResolveAccountLabel(t.ToAccount, membersById),
+                    MoneyMath.FromCents(t.AmountCents)))
+                .ToArray();
+
+            return Result.Success(new FinanceSummaryResponse(
+                access.Config.Id,
+                access.Config.WorkspaceName,
+                access.Config.Currency,
+                access.Config.DefaultSplitRule.ToString().ToUpperInvariant(),
+                defaultWeights,
+                MoneyMath.FromCents(snapshot.SharedPoolBalanceCents),
+                memberBalances,
+                suggestedPlan,
+                alerts));
+        }, cancellationToken);
 }
 
 public sealed record GetFinanceLedgerQuery(Guid WorkspaceId, int Limit = 50) : IQuery<Result<FinanceLedgerResponse>>;
@@ -183,94 +187,95 @@ public sealed class GetFinanceLedgerHandler(
     ICurrentUser currentUser)
     : IRequestHandler<GetFinanceLedgerQuery, Result<FinanceLedgerResponse>>
 {
-    public async Task<Result<FinanceLedgerResponse>> HandleAsync(
+    public Task<Result<FinanceLedgerResponse>> HandleAsync(
         GetFinanceLedgerQuery request,
-        CancellationToken cancellationToken = default)
-    {
-        var accessResult = await FinanceAccessGuard.ValidateAccessAsync(
-            repository,
-            currentUser,
-            request.WorkspaceId,
-            cancellationToken);
-
-        if (accessResult.IsFailure)
+        CancellationToken cancellationToken = default) =>
+        repository.ExecuteInReadSnapshotAsync<Result<FinanceLedgerResponse>>(async ct =>
         {
-            return accessResult.Error;
-        }
+            var accessResult = await FinanceAccessGuard.ValidateAccessAsync(
+                repository,
+                currentUser,
+                request.WorkspaceId,
+                ct);
 
-        var access = accessResult.Value;
-        var membersById = access.Members.ToDictionary(m => m.Id);
-        var limit = Math.Clamp(request.Limit, 1, 200);
+            if (accessResult.IsFailure)
+            {
+                return Result.Failure<FinanceLedgerResponse>(accessResult.Error);
+            }
 
-        var expenses = (await repository.GetExpensesAsync(request.WorkspaceId, cancellationToken))
-            .OrderByDescending(e => e.OccurredAtUtc)
-            .ThenByDescending(e => e.CreatedAtUtc)
-            .Take(limit)
-            .Select(e => new LedgerExpenseItemDto(
-                e.Id,
-                e.Title,
-                e.Category,
-                MoneyMath.FromCents(e.TotalCents),
-                e.Status.ToString().ToUpperInvariant(),
-                e.OccurredAtUtc,
-                e.SourceRef,
-                e.VoidReason,
-                e.ReplacedByEntryId,
-                e.ReplacesEntryId,
-                e.Payers.Select(p => new ExpensePayerDto(
-                    p.Account,
-                    FinanceAccessGuard.ResolveAccountLabel(p.Account, membersById),
-                    MoneyMath.FromCents(p.AmountCents))).ToArray(),
-                e.Lines.OrderBy(l => l.LineOrder).Select(l => new ExpenseLineDto(
-                    l.Description,
-                    MoneyMath.FromCents(l.AmountCents),
-                    l.SplitMode.ToString().ToUpperInvariant(),
-                    l.Allocations.Select(a => new ExpenseAllocationDto(
-                        a.MemberId,
-                        membersById.TryGetValue(a.MemberId, out var m) ? m.Alias : a.MemberId.ToString(),
-                        MoneyMath.FromCents(a.AmountCents))).ToArray())).ToArray()))
-            .ToArray();
+            var access = accessResult.Value;
+            var membersById = access.Members.ToDictionary(m => m.Id);
+            var limit = Math.Clamp(request.Limit, 1, 200);
 
-        var settlements = (await repository.GetSettlementsAsync(request.WorkspaceId, cancellationToken))
-            .OrderByDescending(s => s.SettledAtUtc)
-            .ThenByDescending(s => s.CreatedAtUtc)
-            .Take(limit)
-            .Select(s => new LedgerSettlementItemDto(
-                s.Id,
-                s.FromAccount,
-                FinanceAccessGuard.ResolveAccountLabel(s.FromAccount, membersById),
-                s.ToAccount,
-                FinanceAccessGuard.ResolveAccountLabel(s.ToAccount, membersById),
-                s.Kind.ToString().ToUpperInvariant(),
-                MoneyMath.FromCents(s.AmountCents),
-                s.Status.ToString().ToUpperInvariant(),
-                s.Note,
-                s.SettledAtUtc,
-                s.VoidReason,
-                s.ReplacedByEntryId,
-                s.ReplacesEntryId))
-            .ToArray();
+            var expenses = (await repository.GetExpensesAsync(request.WorkspaceId, ct))
+                .OrderByDescending(e => e.OccurredAtUtc)
+                .ThenByDescending(e => e.CreatedAtUtc)
+                .Take(limit)
+                .Select(e => new LedgerExpenseItemDto(
+                    e.Id,
+                    e.Title,
+                    e.Category,
+                    MoneyMath.FromCents(e.TotalCents),
+                    e.Status.ToString().ToUpperInvariant(),
+                    e.OccurredAtUtc,
+                    e.SourceRef,
+                    e.VoidReason,
+                    e.ReplacedByEntryId,
+                    e.ReplacesEntryId,
+                    e.Payers.Select(p => new ExpensePayerDto(
+                        p.Account,
+                        FinanceAccessGuard.ResolveAccountLabel(p.Account, membersById),
+                        MoneyMath.FromCents(p.AmountCents))).ToArray(),
+                    e.Lines.OrderBy(l => l.LineOrder).Select(l => new ExpenseLineDto(
+                        l.Description,
+                        MoneyMath.FromCents(l.AmountCents),
+                        l.SplitMode.ToString().ToUpperInvariant(),
+                        l.Allocations.Select(a => new ExpenseAllocationDto(
+                            a.MemberId,
+                            membersById.TryGetValue(a.MemberId, out var m) ? m.Alias : a.MemberId.ToString(),
+                            MoneyMath.FromCents(a.AmountCents))).ToArray())).ToArray()))
+                .ToArray();
 
-        var rules = (await repository.GetRecurringRulesAsync(request.WorkspaceId, cancellationToken))
-            .Where(r => r.Status != RecurringRuleStatus.Deleted)
-            .OrderBy(r => r.NextRunDate)
-            .Select(r => new RecurringRuleDto(
-                r.Id,
-                r.Title,
-                r.Category,
-                r.Frequency.ToString().ToUpperInvariant(),
-                r.Interval,
-                r.NextRunDate,
-                r.LastRunDate,
-                r.Status.ToString().ToUpperInvariant(),
-                r.PauseReason))
-            .ToArray();
+            var settlements = (await repository.GetSettlementsAsync(request.WorkspaceId, ct))
+                .OrderByDescending(s => s.SettledAtUtc)
+                .ThenByDescending(s => s.CreatedAtUtc)
+                .Take(limit)
+                .Select(s => new LedgerSettlementItemDto(
+                    s.Id,
+                    s.FromAccount,
+                    FinanceAccessGuard.ResolveAccountLabel(s.FromAccount, membersById),
+                    s.ToAccount,
+                    FinanceAccessGuard.ResolveAccountLabel(s.ToAccount, membersById),
+                    s.Kind.ToString().ToUpperInvariant(),
+                    MoneyMath.FromCents(s.AmountCents),
+                    s.Status.ToString().ToUpperInvariant(),
+                    s.Note,
+                    s.SettledAtUtc,
+                    s.VoidReason,
+                    s.ReplacedByEntryId,
+                    s.ReplacesEntryId))
+                .ToArray();
 
-        return new FinanceLedgerResponse(
-            access.Config.Id,
-            access.Config.Currency,
-            expenses,
-            settlements,
-            rules);
-    }
+            var rules = (await repository.GetRecurringRulesAsync(request.WorkspaceId, ct))
+                .Where(r => r.Status != RecurringRuleStatus.Deleted)
+                .OrderBy(r => r.NextRunDate)
+                .Select(r => new RecurringRuleDto(
+                    r.Id,
+                    r.Title,
+                    r.Category,
+                    r.Frequency.ToString().ToUpperInvariant(),
+                    r.Interval,
+                    r.NextRunDate,
+                    r.LastRunDate,
+                    r.Status.ToString().ToUpperInvariant(),
+                    r.PauseReason))
+                .ToArray();
+
+            return Result.Success(new FinanceLedgerResponse(
+                access.Config.Id,
+                access.Config.Currency,
+                expenses,
+                settlements,
+                rules));
+        }, cancellationToken);
 }

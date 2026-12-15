@@ -110,6 +110,7 @@ public sealed class EfOutboxWriter<TDbContext>(TDbContext dbContext) : IOutboxWr
     where TDbContext : ModuleDbContextBase
 {
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
+    private DateTimeOffset? _lastOccurredAtUtc;
 
     public void Enqueue(IIntegrationEvent integrationEvent)
     {
@@ -117,6 +118,13 @@ public sealed class EfOutboxWriter<TDbContext>(TDbContext dbContext) : IOutboxWr
 
         var eventType = integrationEvent.GetType();
         var traceParent = integrationEvent.TraceParent ?? Activity.Current?.Id;
+        var occurredAt = integrationEvent.OccurredAtUtc;
+        if (_lastOccurredAtUtc.HasValue && occurredAt <= _lastOccurredAtUtc.Value)
+        {
+            occurredAt = _lastOccurredAtUtc.Value.AddMicroseconds(1);
+        }
+
+        _lastOccurredAtUtc = occurredAt;
 
         dbContext.OutboxMessages.Add(new OutboxMessage
         {
@@ -125,7 +133,7 @@ public sealed class EfOutboxWriter<TDbContext>(TDbContext dbContext) : IOutboxWr
             RoutingKey = IntegrationEventRouting.ToRoutingKey(eventType.Name),
             PayloadJson = JsonSerializer.Serialize(integrationEvent, eventType, SerializerOptions),
             TraceParent = traceParent,
-            OccurredAtUtc = integrationEvent.OccurredAtUtc,
+            OccurredAtUtc = occurredAt,
         });
     }
 }
