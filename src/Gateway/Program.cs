@@ -1,9 +1,11 @@
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Threading.RateLimiting;
+using BuildingBlocks.Contracts;
 using BuildingBlocks.Infrastructure.Auth;
 using Gateway.Mcp;
 using Microsoft.Extensions.Options;
+using ModelContextProtocol.AspNetCore;
 using ModelContextProtocol.Protocol;
 
 var wwwrootCandidate = Path.Combine(AppContext.BaseDirectory, "wwwroot");
@@ -62,32 +64,38 @@ builder.Services.AddHttpClient("mcp-federation");
 
 builder.Services.Configure<McpFederationOptions>(options =>
 {
-    var section = builder.Configuration.GetSection("McpFederation:Backends");
-    var configured = section.Get<List<McpBackendTarget>>();
-    if (configured is { Count: > 0 })
-    {
-        options.Backends.AddRange(configured);
-    }
-    else
+    var section = builder.Configuration.GetSection(McpFederationOptions.SectionName);
+    section.Bind(options);
+    if (options.Backends.Count == 0)
     {
         options.Backends.Add(new McpBackendTarget
         {
             Name = "core",
+            ModuleName = ModuleNames.Core,
             BaseAddress = builder.Configuration["Services:core-host:http:0"] ?? "http://core-host",
             UriScheme = "core",
             McpPath = "/mcp",
+            EntryResourceUriTemplate = ModuleCatalog.FindByName(ModuleNames.Core)?.EntryResourceUriTemplate,
         });
         options.Backends.Add(new McpBackendTarget
         {
             Name = "finance",
+            ModuleName = ModuleNames.Finance,
             BaseAddress = builder.Configuration["Services:finance-host:http:0"] ?? "http://finance-host",
             UriScheme = "finance",
             McpPath = "/mcp",
+            EntryResourceUriTemplate = ModuleCatalog.FindByName(ModuleNames.Finance)?.EntryResourceUriTemplate,
         });
     }
 });
 
 builder.Services.AddSingleton(new McpToolRouteRegistry());
+builder.Services.AddSingleton(sp =>
+{
+    var opts = sp.GetRequiredService<IOptions<McpFederationOptions>>().Value;
+    return new McpSessionStateStore(opts.SessionIdleTimeout);
+});
+builder.Services.AddSingleton<UserModuleAccessService>();
 builder.Services.AddScoped<McpFederationRouter>();
 
 builder.Services
@@ -99,31 +107,47 @@ builder.Services
             Version = "1.0.0",
         };
     })
-    .WithHttpTransport(options => options.Stateless = true)
+    .WithHttpTransport(options =>
+    {
+        options.SessionMode = HttpServerSessionMode.Stateful;
+        options.ConfigureSessionOptions = (httpContext, serverOptions, _) =>
+        {
+            var scope = McpRouteScope.Parse(httpContext.Request.Path.Value);
+            serverOptions.Capabilities ??= new ServerCapabilities();
+            serverOptions.Capabilities.Tools ??= new ToolsCapability();
+            serverOptions.Capabilities.Tools.ListChanged = !scope.IsSegmented;
+            serverOptions.Capabilities.Resources ??= new ResourcesCapability();
+            serverOptions.Capabilities.Resources.ListChanged = !scope.IsSegmented;
+            serverOptions.ServerInstructions = scope.IsSegmented
+                ? $"Ruta MCP segmentada para el módulo {scope.TargetModuleName}. Incluye Resources core:// en solo lectura."
+                : "Servidor MCP federado Resource-First. Lee core://context/me para ver espacios, módulos activos y availableModules. Al leer un Resource de un módulo activo (p. ej. finance://...) o invocar open_module_context se desbloquean automáticamente sus herramientas mediante notifications/tools/list_changed.";
+            return Task.CompletedTask;
+        };
+    })
     .WithListToolsHandler(async (ctx, ct) =>
     {
         var router = ctx.Services!.GetRequiredService<McpFederationRouter>();
-        return await router.ListToolsAsync(ct);
+        return await router.ListToolsAsync(ctx.Server, ct);
     })
     .WithCallToolHandler(async (ctx, ct) =>
     {
         var router = ctx.Services!.GetRequiredService<McpFederationRouter>();
-        return await router.CallToolAsync(ctx.Params!, ct);
+        return await router.CallToolAsync(ctx.Params!, ctx.Server, ct);
     })
     .WithListResourcesHandler(async (ctx, ct) =>
     {
         var router = ctx.Services!.GetRequiredService<McpFederationRouter>();
-        return await router.ListResourcesAsync(ct);
+        return await router.ListResourcesAsync(ctx.Server, ct);
     })
     .WithListResourceTemplatesHandler(async (ctx, ct) =>
     {
         var router = ctx.Services!.GetRequiredService<McpFederationRouter>();
-        return await router.ListResourceTemplatesAsync(ct);
+        return await router.ListResourceTemplatesAsync(ctx.Server, ct);
     })
     .WithReadResourceHandler(async (ctx, ct) =>
     {
         var router = ctx.Services!.GetRequiredService<McpFederationRouter>();
-        return await router.ReadResourceAsync(ctx.Params!, ct);
+        return await router.ReadResourceAsync(ctx.Params!, ctx.Server, ct);
     });
 
 builder.Services
@@ -141,10 +165,22 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.UseRateLimiter();
 
-// Unified public MCP facade aggregating all backend module hosts
+// Unified public MCP facade aggregating active backend modules with progressive disclosure
 app.MapMcp("/mcp")
     .RequireAuthorization()
     .RequireRateLimiting("gateway-default");
+
+// Segmented sub-agent MCP routes (/mcp/core, /mcp/finance, etc.)
+var federationOptions = app.Services.GetRequiredService<IOptions<McpFederationOptions>>().Value;
+foreach (var backend in federationOptions.Backends)
+{
+    if (!string.IsNullOrWhiteSpace(backend.Name))
+    {
+        app.MapMcp($"/mcp/{backend.Name.Trim()}")
+            .RequireAuthorization()
+            .RequireRateLimiting("gateway-default");
+    }
+}
 
 // Dev / Ephemeral Preview token issuer for Playground human testing (strictly forbidden in Production)
 if (!app.Environment.IsProduction() &&

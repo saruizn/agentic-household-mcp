@@ -430,6 +430,30 @@ public sealed class MediatorAndContractsTests
         uow.TransactionCount.ShouldBe(1);
     }
 
+    [Fact]
+    public void ModuleCatalogShouldExposeAllModulesWithSchemesAndEntryResourceTemplates()
+    {
+        ModuleCatalog.All.Select(m => m.Name).ShouldBe([ModuleNames.Core, ModuleNames.Finance, ModuleNames.Pantry]);
+
+        var core = ModuleCatalog.FindByName("core");
+        core.ShouldNotBeNull();
+        core.IsAlwaysEnabled.ShouldBeTrue();
+        core.UriScheme.ShouldBe("core");
+
+        var finance = ModuleCatalog.FindByScheme("FINANCE");
+        finance.ShouldNotBeNull();
+        finance.Name.ShouldBe(ModuleNames.Finance);
+        finance.IsAlwaysEnabled.ShouldBeFalse();
+        finance.EntryResourceUriTemplate.ShouldBe("finance://workspaces/{workspaceId}/summary");
+
+        var pantry = ModuleCatalog.FindByName("pantry");
+        pantry.ShouldNotBeNull();
+        pantry.UriScheme.ShouldBe("pantry");
+        pantry.EntryResourceUriTemplate.ShouldBe("pantry://workspaces/{workspaceId}/inventory");
+
+        ModuleCatalog.FindByName("unknown").ShouldBeNull();
+    }
+
     private sealed class RacingCollisionIdempotencyStore(string winnerJson) : IIdempotencyStore
     {
         private bool _collisionOccurred;

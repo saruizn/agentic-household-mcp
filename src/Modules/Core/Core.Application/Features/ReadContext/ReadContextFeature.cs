@@ -1,4 +1,5 @@
 using BuildingBlocks.Application.Abstractions;
+using BuildingBlocks.Contracts;
 using BuildingBlocks.Domain;
 using Core.Application.Abstractions;
 using Core.Domain;
@@ -6,6 +7,11 @@ using Core.Domain;
 namespace Core.Application.Features.ReadContext;
 
 public sealed record GetMyContextQuery : IQuery<Result<MyContextResponse>>;
+
+public sealed record AvailableModuleDto(
+    string Name,
+    string Description,
+    bool IsAlwaysEnabled);
 
 public sealed record UserWorkspaceSummaryDto(
     Guid WorkspaceId,
@@ -21,6 +27,7 @@ public sealed record MyContextResponse(
     string UserId,
     string? Email,
     string? DisplayName,
+    IReadOnlyCollection<AvailableModuleDto> AvailableModules,
     IReadOnlyCollection<UserWorkspaceSummaryDto> Workspaces);
 
 public sealed class GetMyContextHandler(
@@ -28,6 +35,10 @@ public sealed class GetMyContextHandler(
     ICurrentUser currentUser)
     : IRequestHandler<GetMyContextQuery, Result<MyContextResponse>>
 {
+    internal static IReadOnlyCollection<AvailableModuleDto> CatalogDtos { get; } = ModuleCatalog.All
+        .Select(m => new AvailableModuleDto(m.Name, m.Description, m.IsAlwaysEnabled))
+        .ToArray();
+
     public async Task<Result<MyContextResponse>> HandleAsync(
         GetMyContextQuery request,
         CancellationToken cancellationToken = default)
@@ -63,6 +74,7 @@ public sealed class GetMyContextHandler(
             currentUser.UserId,
             currentUser.Email,
             currentUser.DisplayName,
+            CatalogDtos,
             items);
     }
 }
@@ -87,6 +99,7 @@ public sealed record WorkspaceDetailResponse(
     string ActorAlias,
     string ActorRole,
     IReadOnlyCollection<string> EnabledModules,
+    IReadOnlyCollection<AvailableModuleDto> AvailableModules,
     IReadOnlyCollection<NoteItemDto> WorkspaceNotes,
     IReadOnlyCollection<MemberDetailDto> Members);
 
@@ -151,6 +164,7 @@ public sealed class GetWorkspaceDetailHandler(
             actor.Alias,
             actor.Role.ToString().ToUpperInvariant(),
             workspace.Modules.Where(m => m.IsEnabled).Select(m => m.ModuleName).OrderBy(m => m, StringComparer.Ordinal).ToArray(),
+            GetMyContextHandler.CatalogDtos,
             workspaceNotes,
             members);
     }

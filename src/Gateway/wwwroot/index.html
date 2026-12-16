@@ -104,6 +104,11 @@
       <div class="subtitle">Fachada única <code>/mcp</code> (YARP + Core + Finanzas) · Identidad determinista vía JWT Bearer</div>
     </div>
     <div class="actors">
+      <select id="mcpRouteSelect" onchange="changeMcpRoute()" style="width:auto;" aria-label="Ruta MCP">
+        <option value="/mcp">/mcp (progresivo)</option>
+        <option value="/mcp/core">/mcp/core</option>
+        <option value="/mcp/finance">/mcp/finance</option>
+      </select>
       <span class="badge" id="actorBadge">Sin sesión</span>
       <button onclick="loginAs('user-ana', 'ana@demo.local', 'Ana')" id="btn-ana">Entrar como Ana</button>
       <button onclick="loginAs('user-luis', 'luis@demo.local', 'Luis')" id="btn-luis">Entrar como Luis</button>
@@ -140,7 +145,7 @@
         <textarea id="toolArgs">{}</textarea>
       </div>
       <div class="row">
-        <button class="primary" onclick="invokeSelectedTool()">Ejecutar Tool en /mcp</button>
+        <button class="primary" onclick="invokeSelectedTool()">Ejecutar Tool</button>
         <button onclick="newIdempotencyKey()">Nuevo UUID</button>
       </div>
       <pre id="toolOutput">Aquí aparecerá el contrato de 3 partes o el error autocorregible [ERROR_CODE].</pre>
@@ -151,7 +156,17 @@
     let jwtToken = null;
     let currentUserId = null;
     let mcpSessionId = null;
+    let mcpEndpoint = '/mcp';
     let rpcSeq = 1;
+
+    async function changeMcpRoute() {
+      mcpEndpoint = document.getElementById('mcpRouteSelect').value;
+      mcpSessionId = null;
+      if (!jwtToken) return;
+      await initMcpSession();
+      await refreshCatalog();
+      await loadMyContext();
+    }
 
     async function loginAs(userId, email, displayName) {
       const resp = await fetch('/dev/token', {
@@ -181,7 +196,7 @@
       };
       if (mcpSessionId) headers['Mcp-Session-Id'] = mcpSessionId;
 
-      const resp = await fetch('/mcp', {
+      const resp = await fetch(mcpEndpoint, {
         method: 'POST',
         headers,
         body: JSON.stringify({ jsonrpc: '2.0', id: rpcSeq++, method, params })
@@ -199,19 +214,36 @@
       return JSON.parse(raw);
     }
 
+    async function mcpNotify(method, params = {}) {
+      if (!jwtToken) return;
+      const headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json, text/event-stream',
+        'Authorization': `Bearer ${jwtToken}`
+      };
+      if (mcpSessionId) headers['Mcp-Session-Id'] = mcpSessionId;
+      await fetch(mcpEndpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', method, params })
+      });
+    }
+
     async function initMcpSession() {
       await mcpCall('initialize', {
-        protocolVersion: '2025-03-26',
+        protocolVersion: '2025-11-25',
         capabilities: {},
         clientInfo: { name: 'household-playground', version: '1.0.0' }
       });
+      await mcpNotify('notifications/initialized', {});
     }
 
     async function refreshCatalog() {
       const res = await mcpCall('tools/list');
       const tools = res.result?.tools || [];
-      document.getElementById('toolCountBadge').textContent = `${tools.length} tools (< 15)`;
+      document.getElementById('toolCountBadge').textContent = `${tools.length} tools (${mcpEndpoint})`;
       const select = document.getElementById('toolSelect');
+      const previousTool = select.value;
       select.innerHTML = '';
       tools.forEach(t => {
         const opt = document.createElement('option');
@@ -219,6 +251,9 @@
         opt.textContent = `${t.name} — ${(t.description || '').slice(0, 65)}`;
         select.appendChild(opt);
       });
+      if (previousTool && tools.some(t => t.name === previousTool)) {
+        select.value = previousTool;
+      }
       populateToolTemplate();
     }
 
@@ -233,6 +268,10 @@
           creatorAlias: 'Ana',
           initialModules: ['CORE', 'FINANCE'],
           initialMemberAliases: ['Luis']
+        },
+        open_module_context: {
+          module: 'FINANCE',
+          workspaceId: wsId
         },
         record_expense: {
           idempotencyKey: crypto.randomUUID(),
@@ -265,6 +304,7 @@
       const res = await mcpCall('tools/call', { name, arguments: args });
       const text = res.result?.content?.[0]?.text || JSON.stringify(res, null, 2);
       document.getElementById('toolOutput').textContent = text;
+      await refreshCatalog();
       await loadMyContext();
     }
 
@@ -294,6 +334,7 @@
         financeLedger: JSON.parse(finLedger.result?.contents?.[0]?.text || '{}')
       };
       document.getElementById('resourcesOutput').textContent = JSON.stringify(combined, null, 2);
+      await refreshCatalog();
     }
   </script>
 </body>

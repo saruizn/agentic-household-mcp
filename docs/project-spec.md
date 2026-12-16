@@ -51,10 +51,13 @@
   1. **Gateway Host (`YARP + Fachada /mcp`) — *Solo borde y enrutamiento*:**
      - Valida el JWT Bearer, extrae el `UserId` (`sub`) de forma determinista, aplica CORS/rate limiting y propaga `traceparent` (OTel).
      - Enruta peticiones HTTP tradicionales vía **YARP** (`/api/core/*`, `/api/finance/*`, etc.).
-     - Expone `/mcp` actuando como agregador MCP: unifica `tools/list` y `resources/list` de los hosts de dominio y enruta `tools/call` (por registro de tool) y `resources/read` (por esquema URI: `core://`, `finance://`, `pantry://`) al host dueño.
-     - No contiene lógica de negocio ni acceso a bases de datos.
+     - Expone `/mcp` como fachada federada dinámica (`ADR-0005`) con **3 capas**:
+       1. *Visibilidad por usuario:* filtra `tools/list` y `resources/list` según los módulos activos del usuario autenticado (consultando su contexto en Core).
+       2. *Divulgación progresiva por sesión (`McpFederation:DiscoveryMode = Progressive | ActiveModulesOnly`):* cada sesión nueva en `/mcp` arranca ligera con las 4 tools de `Core` (+ `open_module_context` solo si tiene módulos activos latentes) y desbloquea las tools de un módulo al leer cualquiera de sus Resources o invocar `open_module_context`, emitiendo `notifications/tools/list_changed` (y `notifications/resources/list_changed` ante cambios de contexto/módulos).
+       3. *Rutas segmentadas para subagentes (`/mcp/{modulo}`, p. ej. `/mcp/core`, `/mcp/finance`):* exponen directamente las tools del módulo destino sin divulgación progresiva junto a los Resources `core://` en modo solo lectura (sin tools de escritura de `Core`), devolviendo `[TOOL_NOT_AVAILABLE_IN_ROUTE]` si se invoca una tool ajena.
+     - Enruta `tools/call` (por registro dinámico de tool + `open_module_context`) y `resources/read` (por esquema URI: `core://`, `finance://`, `pantry://`) al host dueño. No contiene lógica de negocio ni acceso a bases de datos.
   2. **Core Host:**
-     - Dueño de espacios, miembros, roles, invitaciones y contexto compartido.
+     - Dueño de espacios, miembros, roles, invitaciones, catálogo de módulos (`ModuleCatalog` / `availableModules`) y contexto compartido.
      - BD propia en PostgreSQL + `Outbox`. Publica eventos en RabbitMQ (`WorkspaceCreated`, `MemberAdded`, `MemberLinked`, `MemberArchived`, `ModuleToggled`, etc.).
   3. **Finanzas Host (Contabilidad):**
      - Dueño de gastos, repartos, deudas, liquidaciones y anulaciones auditadas.
@@ -124,8 +127,8 @@ Etiquetado con `[Trait("Category", "Unit" | "Integration" | "E2E")]`:
 
 ### 4.4 Primitivas MCP del Core (2 Resources + 4 Tools)
 - **Resources:**
-  - `core://context/me`: Mapa global del usuario autenticado (espacios activos, módulos habilitados, `myMemberId` / `myAlias`).
-  - `core://workspaces/{workspaceId}`: Detalle completo del espacio (configuración, módulos activos, notas del espacio y lista de miembros con alias, rol, estado y notas personales).
+  - `core://context/me`: Mapa global del usuario autenticado (espacios activos, módulos habilitados, catálogo `availableModules` de módulos activables, `myMemberId` / `myAlias`).
+  - `core://workspaces/{workspaceId}`: Detalle completo del espacio (configuración, módulos activos, catálogo `availableModules`, notas del espacio y lista de miembros con alias, rol, estado y notas personales).
 - **Tools:**
   - `create_workspace`: Crea espacio, asigna al creador como `ADMIN` y permite alta inicial de miembros en lote.
   - `upsert_workspace_members`: Gestión en lote (`ADD_OR_UPDATE`, `ARCHIVE`, `CHANGE_ROLE`, `UNLINK_USER`).

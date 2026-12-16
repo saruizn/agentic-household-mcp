@@ -24,7 +24,7 @@ Most AI demos wrap a CRUD API in a thin prompt. **Agentic Household MCP** explor
 
 - **Deterministic backend, conversational frontend:** The LLM handles natural language and ambiguity; the `.NET 10` backend guarantees exact cent-level arithmetic (*largest remainder* rounding), append-only auditability (`VOIDED`), idempotency (`idempotencyKey` UUID), and deterministic JWT actor identity (never trusting the LLM to pass `userId`).
 - **Strict modular isolation:** `Core` and `Finance` live in separate ASP.NET Core hosts and separate PostgreSQL databases with **zero cross-module `.csproj` references** or synchronous business RPCs — enforced automatically by `NetArchTest`.
-- **Designed for LLM ergonomics:** Compact tool budget (**9 tools < 15**), passive **Resources** for context resolution before writes, uniform **3-part success responses** (*Confirmation + Diff*, *Domain Breakdown*, *Warnings + Summary*), and self-correcting `[ERROR_CODE]` responses (`isError: true`).
+- **Designed for LLM ergonomics:** Compact per-session tool budget via 3-layer dynamic discovery (`ADR-0005` — starting with **4 Core tools** + `open_module_context` on `/mcp`, unlocking enabled domain modules progressively with `notifications/tools/list_changed`, plus direct `/mcp/{module}` sub-agent routes), passive **Resources** before writes, uniform **3-part success responses** (*Confirmation + Diff*, *Domain Breakdown*, *Warnings + Summary*), and self-correcting `[ERROR_CODE]` responses (`isError: true`).
 
 ---
 
@@ -32,7 +32,7 @@ Most AI demos wrap a CRUD API in a thin prompt. **Agentic Household MCP** explor
 
 ```mermaid
 flowchart LR
-    Client["MCP Client / LLM<br/>(JWT Bearer)"] --> GW["Gateway Host<br/>YARP + Federated /mcp + Playground"]
+    Client["MCP Client / LLM<br/>(JWT Bearer)"] --> GW["Gateway Host<br/>YARP + Dynamic /mcp & /mcp/{module} + Playground"]
 
     GW -->|"HTTP /api/core/*<br/>MCP core:// & tools"| Core["Core Host<br/>(Workspaces, Members, Roles, Context)"]
     GW -->|"HTTP /api/finance/*<br/>MCP finance:// & tools"| Finance["Finance Host<br/>(Expenses, Shared Pool, Debt Simplifier)"]
@@ -47,7 +47,7 @@ flowchart LR
 ### Core Engineering Highlights
 | Area | Implementation |
 |---|---|
-| **Edge & Federation** | Single stateless `/mcp` facade + YARP reverse proxy (`Gateway`), deterministic `sub` extraction via JWT Bearer, W3C `traceparent` propagation. |
+| **Edge & Federation** | Stateful dynamic `/mcp` facade + segmented `/mcp/{module}` sub-agent routes (`Gateway`), per-user active-module visibility, per-session progressive tool disclosure (`open_module_context` + `notifications/tools|resources/list_changed`), YARP reverse proxy, deterministic `sub` extraction via JWT Bearer, and W3C `traceparent` propagation. |
 | **Inter-Module Messaging** | Transactional Outbox (`FOR UPDATE SKIP LOCKED`) → RabbitMQ → Idempotent Inbox + local read projections in `Finance`. |
 | **Custom Mediator Pipeline** | `TracingBehavior` → `ValidationBehavior` (FluentValidation) → `IdempotencyBehavior` → `UnitOfWorkBehavior` — zero MediatR dependency. |
 | **Financial Integrity** | Exact `decimal`/cent arithmetic, deterministic *largest remainder* split, append-only ledger (`VOIDED`), chronological min-cash-flow debt simplification, and `SHARED_POOL` support for variable-income couples. |
@@ -62,8 +62,8 @@ Manages isolated `Workspaces`, `User` vs. `Member` (`LINKED`, `MANAGED`, `ARCHIV
 
 | Type | Identifier | Responsibility |
 |---|---|---|
-| **Resource** | `core://context/me` | Authenticated user's active workspaces, enabled modules, and `myMemberId` / `myAlias`. |
-| **Resource** | `core://workspaces/{workspaceId}` | Workspace settings, enabled modules, shared notes, and full member directory. |
+| **Resource** | `core://context/me` | Authenticated user's active workspaces, enabled modules, `availableModules` catalog, and `myMemberId` / `myAlias`. |
+| **Resource** | `core://workspaces/{workspaceId}` | Workspace settings, enabled modules, `availableModules` catalog, shared notes, and full member directory. |
 | **Tool** | `create_workspace` | Creates a workspace, assigns creator as `ADMIN`, and batch-registers initial members. |
 | **Tool** | `upsert_workspace_members` | Batch member management (`ADD_OR_UPDATE`, `ARCHIVE`, `CHANGE_ROLE`, `UNLINK_USER`). |
 | **Tool** | `manage_member_link` | Generates (`GENERATE_INVITE`) and claims (`CLAIM_INVITE`: `MANAGED → LINKED`) invite codes. |
@@ -82,7 +82,7 @@ Manages single-currency rules (ISO-4217), default split weights (`EQUAL`/`WEIGHT
 | **Tool** | `record_settlement` | Records `Member → Member` settlements, `Member → SHARED_POOL` contributions, or pool refunds. |
 | **Tool** | `manage_recurring_expenses` | Creates, updates, pauses, resumes, deletes, or triggers due (`RUN_DUE`) recurring rules. |
 
-> **Phase 2 Roadmap:** `Pantry.*` module emitting `ShoppingTripCompleted` → `Finance` for automatic grocery expense booking.
+> **Gateway Discovery & Phase 2 Roadmap:** On `/mcp` in `Progressive` mode, `Gateway` also surfaces `open_module_context` when dormant enabled modules exist (`ADR-0005`). **Phase 2:** `Pantry.*` module emitting `ShoppingTripCompleted` → `Finance` for automatic grocery expense booking.
 
 ---
 
@@ -97,14 +97,14 @@ This repository is monitored and evaluated by the companion repo-agnostic contro
 
 ## Testing Strategy & Living Regression Ledger
 
-Strict compilation (`TreatWarningsAsErrors=true`, `Nullable=enable`, `AnalysisLevel=latest-recommended`) backed by a **75-test** 4-tier automated pyramid on `main` (continuously grown from live LLM evaluations — see the **[Testing & Agentic Evaluation Ledger](docs/testing-evolution.md)**):
+Strict compilation (`TreatWarningsAsErrors=true`, `Nullable=enable`, `AnalysisLevel=latest-recommended`) backed by an **88-test** 4-tier automated pyramid on `main` (continuously grown from live LLM evaluations — see the **[Testing & Agentic Evaluation Ledger](docs/testing-evolution.md)**):
 
 | Tier | Filter | Tests on `main` | Stack | Coverage |
 |---|---|---:|---|---|
-| **1. Unit** | `Category=Unit` | **54** | xUnit + Shouldly | Domain invariants, zero-sum `SHARED_POOL` accounting, RBAC & last-`LINKED`-admin guards, strict named-enum & ISO-4217 validation, out-of-order consumer idempotency, *largest remainder* rounding, state machines, validators, JWT security guards, atomic actor+workspace-scoped idempotency & collision recovery, mediator behaviors. |
+| **1. Unit** | `Category=Unit` | **65** | xUnit + Shouldly | Domain invariants, zero-sum `SHARED_POOL` accounting, RBAC & last-`LINKED`-admin guards, strict named-enum & ISO-4217 validation, out-of-order consumer idempotency, *largest remainder* rounding, state machines, validators, JWT security guards, atomic actor+workspace-scoped idempotency & collision recovery, mediator behaviors, `ModuleCatalog`, and Gateway dynamic discovery / session disclosure / route scoping. |
 | **2. Architecture** | `Category=Architecture` | **7** | `NetArchTest` | Zero infra deps in `*.Domain`, zero EF Core in `*.Application`, zero cross-module references. |
 | **3. Integration** | `Category=Integration` | **6** | `Testcontainers` + `WebApplicationFactory` | Real PostgreSQL migrations, `Outbox → RabbitMQ → Inbox` delivery, idempotency replay. |
-| **4. End-to-End MCP** | `Category=E2E` | **8** | Multi-host + `McpClient` + JWT | Full `Gateway /mcp` contract across all 14 Core & Finance use cases + negative/RBAC paths. |
+| **4. End-to-End MCP** | `Category=E2E` | **10** | Multi-host + `McpClient` + JWT | Full `Gateway /mcp` contract across all 14 Core & Finance use cases, negative/RBAC paths, per-user module visibility, progressive session disclosure (`notifications/tools/list_changed`), and segmented `/mcp/core` & `/mcp/finance` routes. |
 
 > **Why live LLM evals matter:** During our first clean multi-actor run with `google/gemini-4-hydrogen`, the simulator exposed a **real cross-tenant `idempotencyKey` collision bug** (LLMs reuse predictable UUIDs across users) and a **`SHARED_POOL` tool-UX ambiguity** — both fixed and permanently locked down as deterministic regression tests. Full latency telemetry (`13–150 ms` warm MCP vs. `97.1%` LLM inference) and test-growth history are tracked in [docs/testing-evolution.md](docs/testing-evolution.md).
 
@@ -150,3 +150,4 @@ dotnet run --project src/AppHost
   - [ADR-0002: Modular Hosts, Local Projections & RabbitMQ Outbox/Inbox](docs/architecture/adr/0002-modular-hosts-outbox-rabbitmq.md)
   - [ADR-0003: Custom Mediator, Uniform MCP Contracts & JWT Identity](docs/architecture/adr/0003-custom-mediator-and-mcp-contracts.md)
   - [ADR-0004: PostgreSQL Code-First, Auto-Migrations & Ephemeral PR Previews](docs/architecture/adr/0004-postgresql-code-first-and-ephemeral-envs.md)
+  - [ADR-0005: Dynamic MCP Discovery, Segmented Routes & Progressive Tool Disclosure](docs/architecture/adr/0005-dynamic-mcp-discovery-and-progressive-disclosure.md)
