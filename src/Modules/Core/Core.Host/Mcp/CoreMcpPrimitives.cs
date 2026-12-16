@@ -20,7 +20,7 @@ public sealed class CoreMcpResources(ISender sender)
         Name = "core_context_me",
         Title = "Contexto global del usuario autenticado",
         MimeType = "application/json")]
-    [Description("Devuelve los espacios activos del usuario autenticado, módulos habilitados y su myMemberId/myAlias.")]
+    [Description("Devuelve los espacios activos del usuario autenticado, módulos habilitados, catálogo availableModules activable con update_workspace_context y su myMemberId/myAlias.")]
     public async Task<string> GetMyContextAsync(CancellationToken cancellationToken)
     {
         var result = await sender.SendAsync(new GetMyContextQuery(), cancellationToken);
@@ -34,7 +34,7 @@ public sealed class CoreMcpResources(ISender sender)
         Name = "core_workspace_detail",
         Title = "Detalle completo del espacio de convivencia",
         MimeType = "application/json")]
-    [Description("Devuelve configuración, módulos activos, notas compartidas y lista de miembros (alias, rol, estado y notas personales) de un espacio.")]
+    [Description("Devuelve configuración, módulos activos, catálogo availableModules activable con update_workspace_context, notas compartidas y lista de miembros (alias, rol, estado y notas personales) de un espacio.")]
     public async Task<string> GetWorkspaceDetailAsync(
         [Description("UUID del espacio de convivencia.")] Guid workspaceId,
         CancellationToken cancellationToken)

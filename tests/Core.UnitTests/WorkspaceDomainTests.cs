@@ -316,6 +316,25 @@ public sealed class WorkspaceDomainTests
         replay.Error.Code.ShouldBe("INVITE_EXPIRED");
     }
 
+    [Fact]
+    public async Task GetMyContextAndWorkspaceDetailShouldExposeAvailableModules()
+    {
+        var ws = Workspace.Create("Piso", "UTC", "user-ana", "Ana", ["FINANCE"], [], Now).Value;
+        var repo = new InMemoryWorkspaceRepository(ws);
+        var anaUser = new StaticCurrentUser("user-ana");
+
+        var myContext = await new GetMyContextHandler(repo, anaUser).HandleAsync(new GetMyContextQuery());
+        myContext.IsSuccess.ShouldBeTrue();
+        myContext.Value.AvailableModules.Select(m => m.Name).ShouldBe(["CORE", "FINANCE", "PANTRY"]);
+        myContext.Value.AvailableModules.Single(m => m.Name == "CORE").IsAlwaysEnabled.ShouldBeTrue();
+        myContext.Value.AvailableModules.Single(m => m.Name == "FINANCE").IsAlwaysEnabled.ShouldBeFalse();
+
+        var detail = await new GetWorkspaceDetailHandler(repo, anaUser).HandleAsync(new GetWorkspaceDetailQuery(ws.Id));
+        detail.IsSuccess.ShouldBeTrue();
+        detail.Value.AvailableModules.Select(m => m.Name).ShouldBe(["CORE", "FINANCE", "PANTRY"]);
+        detail.Value.EnabledModules.ShouldBe(["CORE", "FINANCE"]);
+    }
+
     private sealed class FixedClock(DateTimeOffset now) : IClock
     {
         public DateTimeOffset UtcNow => now;

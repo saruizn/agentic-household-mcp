@@ -10,9 +10,9 @@
 |---|---|---|
 | `src/AppHost` | Orquestación `.NET Aspire` (PostgreSQL, RabbitMQ, Gateway, hosts de dominio, migrations/seed runner). | Solo composición e infraestructura local/entornos. |
 | `src/ServiceDefaults` | OpenTelemetry (trazas, métricas, logs), `Microsoft.Extensions.Http.Resilience`, Health Checks. | Compartido por todos los hosts; sin lógica de negocio. |
-| `src/BuildingBlocks` | Mediador custom + pipeline behaviors, `Result` / errores `[ERROR_CODE]`, abstracciones Outbox/Inbox, RabbitMQ EventBus, `ICurrentUser` (JWT) y `BuildingBlocks.Contracts` (eventos de integración). | Cero lógica de negocio de módulos. |
-| `src/Gateway` | Borde HTTP (**YARP** `/api/{modulo}/*`) + **Fachada única `/mcp`** (agrega `tools/list` y `resources/list`; enruta `tools/call` y `resources/read`), validación JWT Bearer, extracción determinista de `UserId` (`sub`), CORS/rate limiting, `traceparent` OTel y Playground Web. | Sin lógica de negocio ni acceso a bases de datos. |
-| `src/Modules/Core` | Espacios (`Workspace`), `User` vs. `Member` (`LINKED`/`MANAGED`/`ARCHIVED`), roles, invitaciones, módulos activos y contexto compartido. 2 Resources + 4 Tools. | BD PostgreSQL propia + Outbox. |
+| `src/BuildingBlocks` | Mediador custom + pipeline behaviors, `Result` / errores `[ERROR_CODE]`, abstracciones Outbox/Inbox, RabbitMQ EventBus, `ICurrentUser` (JWT) y `BuildingBlocks.Contracts` (eventos de integración + `ModuleCatalog`). | Cero lógica de negocio de módulos. |
+| `src/Gateway` | Borde HTTP (**YARP** `/api/{modulo}/*`) + **Fachada `/mcp` y rutas segmentadas `/mcp/{modulo}`** (`ADR-0005`: visibilidad por módulos activos del usuario, divulgación progresiva por sesión con `open_module_context` y `notifications/*_list_changed`, validación JWT Bearer, `UserId` desde `sub`, CORS/rate limiting, `traceparent` OTel y Playground Web). | Sin lógica de negocio ni acceso a bases de datos; referencia únicamente `BuildingBlocks.Contracts`. |
+| `src/Modules/Core` | Espacios (`Workspace`), `User` vs. `Member` (`LINKED`/`MANAGED`/`ARCHIVED`), roles, invitaciones, módulos activos, catálogo `availableModules` y contexto compartido. 2 Resources + 4 Tools. | BD PostgreSQL propia + Outbox. |
 | `src/Modules/Finance` | Moneda única, gastos (1..N pagadores, 1..N líneas, `SHARED_POOL`), libro mayor inmutable (`VOIDED`), balances netos, deuda simplificada, liquidaciones y recurrentes. 2 Resources + 5 Tools. | BD PostgreSQL propia + Outbox/Inbox; proyección local de Core por eventos. |
 | `src/Modules/Pantry` *(Fase 2)* | Compras y despensa; emitirá `ShoppingTripCompleted`. | Mismo aislamiento que `Core` y `Finance`. |
 | `tests/Architecture.Tests` | Reglas `NetArchTest` de aislamiento de capas y módulos. | Debe pasar siempre en verde. |
@@ -62,7 +62,7 @@ dotnet test --filter Category=E2E
      2. Desglose específico del dominio.
      3. Advertencias parciales no bloqueantes + nuevo estado resumido.
    - Errores de negocio autocorregibles con `isError: true`: `[ERROR_CODE]`, motivo, contexto actual y siguiente paso sugerido.
-   - Presupuesto total del servidor: **< 15 tools** en `/mcp`.
+   - Presupuesto de tools: **< 15 tools** expuestas inicialmente por sesión en `/mcp` (`4` de Core + `open_module_context` si existen módulos activos latentes) o en cada ruta segmentada `/mcp/{modulo}`, mediante visibilidad por módulos activos y divulgación progresiva (`ADR-0005`).
 4. **Identidad determinista vía JWT Bearer:**
    - El actor (`UserId`) siempre se obtiene desde `ICurrentUser` (claim `sub` del JWT validado). **Nunca** expongas `userId` ni la identidad del actor como parámetro de entrada para el LLM.
 5. **Integración con contenedores reales:**

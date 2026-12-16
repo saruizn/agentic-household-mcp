@@ -195,6 +195,7 @@ public sealed class FullStackMcpFixture : IAsyncLifetime
 [Trait("Category", "E2E")]
 public sealed class GatewayMcpEndToEndTests(FullStackMcpFixture fixture) : IClassFixture<FullStackMcpFixture>
 {
+    private static readonly string[] CoreOnlyModules = ["CORE"];
     private static readonly string[] CoreAndFinanceModules = ["CORE", "FINANCE"];
     private static readonly string[] LuisOnlyAlias = ["Luis"];
     private static readonly string[] LuisAndCarlosAliases = ["Luis", "Carlos"];
@@ -221,14 +222,18 @@ public sealed class GatewayMcpEndToEndTests(FullStackMcpFixture fixture) : IClas
         var anaJwt = DevJwtTokenGenerator.GenerateToken("e2e-s1-ana", "ana@example.com", "Ana");
         await using var mcpClient = await CreateMcpClientAsync(anaJwt);
 
-        // 3) Federated tools/list aggregates Core (4) + Finance (5) = 9 tools (< 15)
+        // 3) Brand-new user with 0 workspaces starts lightweight with Core (4) tools (< 15)
+        var initialTools = await mcpClient.ListToolsAsync();
+        initialTools.Count.ShouldBe(4);
+        initialTools.Count.ShouldBeLessThan(15);
+
+        // 4) Create workspace + wait for Outbox -> RabbitMQ -> Finance Inbox sync (implicit unlock of FINANCE)
+        var (workspaceId, anaMemberId, members) = await CreateSyncedWorkspaceAsync(mcpClient, "Piso E2E SharedPool", "Ana", LuisOnlyAlias);
+        var luisMemberId = members["Luis"];
+
         var tools = await mcpClient.ListToolsAsync();
         tools.Count.ShouldBe(9);
         tools.Count.ShouldBeLessThan(15);
-
-        // 4) Create workspace + wait for Outbox -> RabbitMQ -> Finance Inbox sync
-        var (workspaceId, anaMemberId, members) = await CreateSyncedWorkspaceAsync(mcpClient, "Piso E2E SharedPool", "Ana", LuisOnlyAlias);
-        var luisMemberId = members["Luis"];
 
         // 5) Couple SHARED_POOL contributions + common grocery expense -> 0 personal debt
         var contrib = await mcpClient.CallToolAsync("record_settlement", new Dictionary<string, object?>
@@ -1042,6 +1047,224 @@ public sealed class GatewayMcpEndToEndTests(FullStackMcpFixture fixture) : IClas
         deleteRule.IsError.ShouldNotBe(true);
     }
 
+    [Fact]
+    public async Task Scenario9DynamicVisibilityProgressiveDisclosureAndListChangedNotifications()
+    {
+        var anaJwt = DevJwtTokenGenerator.GenerateToken("e2e-s9-ana", "ana9@example.com", "Ana");
+        await using var anaMcp = await CreateMcpClientAsync(anaJwt);
+
+        var toolChangedCount = 0;
+        var resourceChangedCount = 0;
+        var toolChangedSignal = new SemaphoreSlim(0);
+        var resourceChangedSignal = new SemaphoreSlim(0);
+
+        await using var toolSub = anaMcp.RegisterNotificationHandler(
+            NotificationMethods.ToolListChangedNotification,
+            (_, _) =>
+            {
+                Interlocked.Increment(ref toolChangedCount);
+                toolChangedSignal.Release();
+                return ValueTask.CompletedTask;
+            });
+
+        await using var resourceSub = anaMcp.RegisterNotificationHandler(
+            NotificationMethods.ResourceListChangedNotification,
+            (_, _) =>
+            {
+                Interlocked.Increment(ref resourceChangedCount);
+                resourceChangedSignal.Release();
+                return ValueTask.CompletedTask;
+            });
+
+        // 1) User with 0 workspaces sees ONLY Core tools & Core resources, plus availableModules in core://context/me
+        var initialTools = await anaMcp.ListToolsAsync();
+        initialTools.Count.ShouldBe(4);
+        initialTools.ShouldNotContain(t => t.Name == "record_expense");
+        initialTools.ShouldNotContain(t => t.Name == "open_module_context");
+
+        var initialTemplates = await anaMcp.ListResourceTemplatesAsync();
+        initialTemplates.ShouldNotContain(t => t.UriTemplate.StartsWith("finance://", StringComparison.OrdinalIgnoreCase));
+
+        using (var myCtx = await ReadJsonResourceAsync(anaMcp, "core://context/me"))
+        {
+            var available = myCtx.RootElement.GetProperty("availableModules")
+                .EnumerateArray()
+                .Select(m => m.GetProperty("name").GetString()!)
+                .ToArray();
+            available.ShouldContain("CORE");
+            available.ShouldContain("FINANCE");
+            available.ShouldContain("PANTRY");
+        }
+
+        // 2) Create workspace with CORE only -> Finance remains invisible
+        var createCoreOnly = await anaMcp.CallToolAsync("create_workspace", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["name"] = "Solo Core E2E",
+            ["timeZone"] = "Europe/Madrid",
+            ["creatorAlias"] = "Ana",
+            ["initialModules"] = CoreOnlyModules,
+            ["initialMemberAliases"] = LuisOnlyAlias,
+        });
+        createCoreOnly.IsError.ShouldNotBe(true);
+        var workspaceId = Guid.Parse(ExtractStructuredProperty(createCoreOnly, "workspaceId"));
+
+        (await anaMcp.ListToolsAsync()).Count.ShouldBe(4);
+        (await anaMcp.ListResourceTemplatesAsync()).ShouldNotContain(t => t.UriTemplate.StartsWith("finance://", StringComparison.OrdinalIgnoreCase));
+
+        // 3) Enable FINANCE -> list_changed notifications fire, finance:// resources appear, and open_module_context unlocks in progressive mode
+        while (toolChangedSignal.CurrentCount > 0)
+        {
+            await toolChangedSignal.WaitAsync();
+        }
+        while (resourceChangedSignal.CurrentCount > 0)
+        {
+            await resourceChangedSignal.WaitAsync();
+        }
+
+        var enableFinance = await anaMcp.CallToolAsync("update_workspace_context", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["moduleToggles"] = new[] { new { moduleName = "FINANCE", isEnabled = true } },
+        });
+        enableFinance.IsError.ShouldNotBe(true);
+
+        (await toolChangedSignal.WaitAsync(TimeSpan.FromSeconds(5))).ShouldBeTrue();
+        (await resourceChangedSignal.WaitAsync(TimeSpan.FromSeconds(5))).ShouldBeTrue();
+
+        var enabledTemplates = await anaMcp.ListResourceTemplatesAsync();
+        enabledTemplates.ShouldContain(t => t.UriTemplate.StartsWith("finance://", StringComparison.OrdinalIgnoreCase));
+
+        var dormantTools = await anaMcp.ListToolsAsync();
+        dormantTools.Count.ShouldBe(5);
+        dormantTools.ShouldContain(t => t.Name == "open_module_context");
+        dormantTools.ShouldNotContain(t => t.Name == "record_expense");
+
+        // Wait for RabbitMQ Outbox -> Finance Inbox projection sync before opening Finance summary
+        using var _ = await WaitForFinanceResourceSuccessAsync(anaMcp, $"finance://workspaces/{workspaceId}/summary");
+
+        // 4) Open a second fresh session for the same user -> verify per-session progressive disclosure starts light (5 tools)
+        await using var session2 = await CreateMcpClientAsync(anaJwt);
+        var session2ToolSignal = new SemaphoreSlim(0);
+        await using var session2Sub = session2.RegisterNotificationHandler(
+            NotificationMethods.ToolListChangedNotification,
+            (_, _) =>
+            {
+                session2ToolSignal.Release();
+                return ValueTask.CompletedTask;
+            });
+
+        var s2Initial = await session2.ListToolsAsync();
+        s2Initial.Count.ShouldBe(5);
+        s2Initial.ShouldContain(t => t.Name == "open_module_context");
+        s2Initial.ShouldNotContain(t => t.Name == "record_expense");
+
+        // Explicit unlock via open_module_context in session 2 returns summary + triggers list_changed -> 9 tools!
+        var openRes = await session2.CallToolAsync("open_module_context", new Dictionary<string, object?>
+        {
+            ["module"] = "FINANCE",
+            ["workspaceId"] = workspaceId.ToString(),
+        });
+        openRes.IsError.ShouldNotBe(true);
+        (await session2ToolSignal.WaitAsync(TimeSpan.FromSeconds(5))).ShouldBeTrue();
+
+        var s2Unlocked = await session2.ListToolsAsync();
+        s2Unlocked.Count.ShouldBe(9);
+        s2Unlocked.ShouldContain(t => t.Name == "record_expense");
+        s2Unlocked.ShouldNotContain(t => t.Name == "open_module_context");
+
+        // 5) Open a third fresh session -> verify implicit unlock by reading finance:// resource directly!
+        await using var session3 = await CreateMcpClientAsync(anaJwt);
+        var session3ToolSignal = new SemaphoreSlim(0);
+        await using var session3Sub = session3.RegisterNotificationHandler(
+            NotificationMethods.ToolListChangedNotification,
+            (_, _) =>
+            {
+                session3ToolSignal.Release();
+                return ValueTask.CompletedTask;
+            });
+
+        (await session3.ListToolsAsync()).Count.ShouldBe(5);
+        using var readSummary = await ReadJsonResourceAsync(session3, $"finance://workspaces/{workspaceId}/summary");
+        readSummary.RootElement.GetProperty("currency").GetString().ShouldBe("EUR");
+        (await session3ToolSignal.WaitAsync(TimeSpan.FromSeconds(5))).ShouldBeTrue();
+
+        var s3Unlocked = await session3.ListToolsAsync();
+        s3Unlocked.Count.ShouldBe(9);
+        s3Unlocked.ShouldContain(t => t.Name == "record_expense");
+
+        // 6) Disabling FINANCE removes Finance tools and templates again
+        var disableFinance = await session3.CallToolAsync("update_workspace_context", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["moduleToggles"] = new[] { new { moduleName = "FINANCE", isEnabled = false } },
+        });
+        disableFinance.IsError.ShouldNotBe(true);
+
+        (await session3.ListToolsAsync()).Count.ShouldBe(4);
+        (await session3.ListResourceTemplatesAsync()).ShouldNotContain(t => t.UriTemplate.StartsWith("finance://", StringComparison.OrdinalIgnoreCase));
+        Volatile.Read(ref toolChangedCount).ShouldBeGreaterThan(0);
+        Volatile.Read(ref resourceChangedCount).ShouldBeGreaterThan(0);
+    }
+
+    [Fact]
+    public async Task Scenario10SegmentedSubAgentMcpRoutes()
+    {
+        var anaJwt = DevJwtTokenGenerator.GenerateToken("e2e-s10-ana", "ana10@example.com", "Ana");
+        await using var mainMcp = await CreateMcpClientAsync(anaJwt);
+        var (workspaceId, anaId, _) = await CreateSyncedWorkspaceAsync(mainMcp, "Subagentes E2E", "Ana", LuisOnlyAlias);
+
+        // 1) /mcp/core exposes ONLY Core tools and Core resources
+        await using var coreAgent = await CreateMcpClientAsync(anaJwt, "/mcp/core");
+        var coreTools = await coreAgent.ListToolsAsync();
+        coreTools.Count.ShouldBe(4);
+        coreTools.ShouldContain(t => t.Name == "create_workspace");
+        coreTools.ShouldNotContain(t => t.Name == "record_expense");
+        coreTools.ShouldNotContain(t => t.Name == "open_module_context");
+
+        var coreResources = await coreAgent.ListResourcesAsync();
+        coreResources.ShouldContain(r => r.Uri == "core://context/me");
+        coreResources.ShouldNotContain(r => r.Uri.StartsWith("finance://", StringComparison.OrdinalIgnoreCase));
+
+        // 2) /mcp/finance exposes Finance tools immediately (no Core write tools, no open_module_context) + read-only core:// resources
+        await using var financeAgent = await CreateMcpClientAsync(anaJwt, "/mcp/finance");
+        var financeTools = await financeAgent.ListToolsAsync();
+        financeTools.Count.ShouldBe(5);
+        financeTools.ShouldContain(t => t.Name == "record_expense");
+        financeTools.ShouldNotContain(t => t.Name == "create_workspace");
+        financeTools.ShouldNotContain(t => t.Name == "open_module_context");
+
+        var finTemplates = await financeAgent.ListResourceTemplatesAsync();
+        finTemplates.ShouldContain(t => t.UriTemplate.StartsWith("finance://", StringComparison.OrdinalIgnoreCase));
+        finTemplates.ShouldContain(t => t.UriTemplate.StartsWith("core://", StringComparison.OrdinalIgnoreCase));
+
+        using (var coreWs = await ReadJsonResourceAsync(financeAgent, $"core://workspaces/{workspaceId}"))
+        {
+            coreWs.RootElement.GetProperty("name").GetString().ShouldBe("Subagentes E2E");
+        }
+
+        // Calling a Core write tool from /mcp/finance is rejected cleanly
+        var blockedCoreWrite = await financeAgent.CallToolAsync("create_workspace", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["name"] = "No permitido en /mcp/finance",
+        });
+        AssertMcpErrorCode(blockedCoreWrite, "TOOL_NOT_AVAILABLE_IN_ROUTE");
+
+        // Calling a Finance write tool from /mcp/finance works end-to-end
+        var expenseRes = await financeAgent.CallToolAsync("record_expense", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["title"] = "Gasto desde subagente finanzas",
+            ["payers"] = new[] { new { account = anaId.ToString(), amount = 40m } },
+            ["lines"] = new[] { new { description = "Compra", amount = 40m, splitMode = "EQUAL" } },
+        });
+        expenseRes.IsError.ShouldNotBe(true);
+    }
+
     private static void AssertMcpErrorCode(CallToolResult result, string expectedCode)
     {
         result.IsError.ShouldBe(true);
@@ -1050,7 +1273,7 @@ public sealed class GatewayMcpEndToEndTests(FullStackMcpFixture fixture) : IClas
         text.ShouldContain("Siguiente paso sugerido:");
     }
 
-    private async Task<McpClient> CreateMcpClientAsync(string jwt)
+    private async Task<McpClient> CreateMcpClientAsync(string jwt, string path = "/mcp")
     {
         var httpClient = new HttpClient();
         httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
@@ -1058,8 +1281,8 @@ public sealed class GatewayMcpEndToEndTests(FullStackMcpFixture fixture) : IClas
         var transport = new HttpClientTransport(
             new HttpClientTransportOptions
             {
-                Endpoint = new Uri(fixture.GatewayBaseUri, "/mcp"),
-                Name = "e2e-test-client",
+                Endpoint = new Uri(fixture.GatewayBaseUri, path),
+                Name = $"e2e-test-client-{path.Trim('/')}",
             },
             httpClient,
             ownsHttpClient: true);
