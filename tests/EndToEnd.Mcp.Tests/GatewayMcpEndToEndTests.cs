@@ -47,6 +47,8 @@ public sealed class FullStackMcpFixture : IAsyncLifetime
             await cmdCore.ExecuteNonQueryAsync();
             await using var cmdFinance = new NpgsqlCommand("CREATE DATABASE financedb;", conn);
             await cmdFinance.ExecuteNonQueryAsync();
+            await using var cmdPantry = new NpgsqlCommand("CREATE DATABASE pantrydb;", conn);
+            await cmdPantry.ExecuteNonQueryAsync();
         }
 
         var pgBuilder = new NpgsqlConnectionStringBuilder(Postgres.GetConnectionString());
@@ -54,14 +56,18 @@ public sealed class FullStackMcpFixture : IAsyncLifetime
         var coreConnString = pgBuilder.ConnectionString;
         pgBuilder.Database = "financedb";
         var financeConnString = pgBuilder.ConnectionString;
+        pgBuilder.Database = "pantrydb";
+        var pantryConnString = pgBuilder.ConnectionString;
         var rabbitConnString = RabbitMq.GetConnectionString();
 
         var corePort = GetFreeTcpPort();
         var financePort = GetFreeTcpPort();
+        var pantryPort = GetFreeTcpPort();
         var gatewayPort = GetFreeTcpPort();
 
         var coreUrl = $"http://127.0.0.1:{corePort}";
         var financeUrl = $"http://127.0.0.1:{financePort}";
+        var pantryUrl = $"http://127.0.0.1:{pantryPort}";
         var gatewayUrl = $"http://127.0.0.1:{gatewayPort}";
         GatewayBaseUri = new Uri(gatewayUrl);
 
@@ -92,6 +98,18 @@ public sealed class FullStackMcpFixture : IAsyncLifetime
             });
 
         StartHostProcess(
+            Path.Combine(outputDir, "Pantry.Host.dll"),
+            pantryUrl,
+            new Dictionary<string, string>
+            {
+                ["ConnectionStrings__pantrydb"] = pantryConnString,
+                ["ConnectionStrings__messaging"] = rabbitConnString,
+                ["Database__AutoMigrate"] = "true",
+                ["Messaging__EnableWorkers"] = "true",
+                ["RabbitMq__OutboxPollInterval"] = "00:00:00.200",
+            });
+
+        StartHostProcess(
             Path.Combine(outputDir, "Gateway.dll"),
             gatewayUrl,
             new Dictionary<string, string>
@@ -99,17 +117,22 @@ public sealed class FullStackMcpFixture : IAsyncLifetime
                 ["Playground__EnableDevTokens"] = "true",
                 ["Services__core-host__http__0"] = coreUrl,
                 ["Services__finance-host__http__0"] = financeUrl,
+                ["Services__pantry-host__http__0"] = pantryUrl,
                 ["ReverseProxy__Routes__coreApi__ClusterId"] = "coreCluster",
                 ["ReverseProxy__Routes__coreApi__Match__Path"] = "/api/core/{**catch-all}",
                 ["ReverseProxy__Routes__financeApi__ClusterId"] = "financeCluster",
                 ["ReverseProxy__Routes__financeApi__Match__Path"] = "/api/finance/{**catch-all}",
+                ["ReverseProxy__Routes__pantryApi__ClusterId"] = "pantryCluster",
+                ["ReverseProxy__Routes__pantryApi__Match__Path"] = "/api/pantry/{**catch-all}",
                 ["ReverseProxy__Clusters__coreCluster__Destinations__coreHost__Address"] = coreUrl,
                 ["ReverseProxy__Clusters__financeCluster__Destinations__financeHost__Address"] = financeUrl,
+                ["ReverseProxy__Clusters__pantryCluster__Destinations__pantryHost__Address"] = pantryUrl,
             });
 
         await Task.WhenAll(
             WaitForHealthyAsync(new Uri($"{coreUrl}/health")),
             WaitForHealthyAsync(new Uri($"{financeUrl}/health")),
+            WaitForHealthyAsync(new Uri($"{pantryUrl}/health")),
             WaitForHealthyAsync(new Uri($"{gatewayUrl}/health")));
     }
 
@@ -873,7 +896,7 @@ public sealed class GatewayMcpEndToEndTests(FullStackMcpFixture fixture) : IClas
         var unknownTool = await anaMcp.CallToolAsync("nonexistent_tool", new Dictionary<string, object?>());
         AssertMcpErrorCode(unknownTool, "TOOL_NOT_FOUND");
 
-        var unknownSchemeRes = await anaMcp.ReadResourceAsync("pantry://workspaces/test");
+        var unknownSchemeRes = await anaMcp.ReadResourceAsync("unknownmodule://workspaces/test");
         unknownSchemeRes.Contents.OfType<TextResourceContents>().Single().Text.ShouldContain("[RESOURCE_SCHEME_NOT_FOUND]");
 
         var (workspaceId, anaId, members) = await CreateSyncedWorkspaceAsync(anaMcp, "Piso Negative Finance", "Ana", LuisOnlyAlias);
@@ -1263,6 +1286,174 @@ public sealed class GatewayMcpEndToEndTests(FullStackMcpFixture fixture) : IClas
             ["lines"] = new[] { new { description = "Compra", amount = 40m, splitMode = "EQUAL" } },
         });
         expenseRes.IsError.ShouldNotBe(true);
+    }
+
+    [Fact]
+    public async Task Scenario11PantryEndToEndProgressiveDisclosureSegmentedRouteAndCrossModuleFinanceBooking()
+    {
+        var anaJwt = DevJwtTokenGenerator.GenerateToken("e2e-s11-ana", "ana11@example.com", "Ana");
+        await using var anaMcp = await CreateMcpClientAsync(anaJwt);
+
+        var (workspaceId, anaId, _) = await CreateSyncedWorkspaceAsync(anaMcp, "Hogar Despensa E2E", "Ana", LuisOnlyAlias);
+
+        // 1) Enable PANTRY module in Core via update_workspace_context
+        var enablePantry = await anaMcp.CallToolAsync("update_workspace_context", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["moduleToggles"] = new[] { new { moduleName = ModuleNames.Pantry, isEnabled = true } },
+        });
+        enablePantry.IsError.ShouldNotBe(true);
+
+        // Wait for Pantry projection to sync via RabbitMQ before unlocking
+        var toolListChanged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var sub = anaMcp.RegisterNotificationHandler(
+            NotificationMethods.ToolListChangedNotification,
+            (_, _) =>
+            {
+                toolListChanged.TrySetResult(true);
+                return ValueTask.CompletedTask;
+            });
+
+        // 2) Unlock PANTRY progressively on /mcp via open_module_context
+        var openPantry = await anaMcp.CallToolAsync("open_module_context", new Dictionary<string, object?>
+        {
+            ["module"] = ModuleNames.Pantry,
+            ["workspaceId"] = workspaceId.ToString(),
+        });
+        openPantry.IsError.ShouldNotBe(true);
+        (await Task.WhenAny(toolListChanged.Task, Task.Delay(5000))).ShouldBe(toolListChanged.Task);
+
+        var toolsAfterUnlock = await anaMcp.ListToolsAsync();
+        toolsAfterUnlock.ShouldContain(t => t.Name == "upsert_pantry_items");
+        toolsAfterUnlock.ShouldContain(t => t.Name == "manage_shopping_list");
+        toolsAfterUnlock.ShouldContain(t => t.Name == "manage_shopping_trip");
+
+        // 3) Verify segmented route /mcp/pantry exposes only Pantry tools + read-only core:// resources
+        await using var pantryAgent = await CreateMcpClientAsync(anaJwt, "/mcp/pantry");
+        var pantryTools = await pantryAgent.ListToolsAsync();
+        pantryTools.Count.ShouldBe(3);
+        pantryTools.ShouldContain(t => t.Name == "upsert_pantry_items");
+        pantryTools.ShouldNotContain(t => t.Name == "record_expense");
+        pantryTools.ShouldNotContain(t => t.Name == "create_workspace");
+
+        var blockedFinanceCall = await pantryAgent.CallToolAsync("record_expense", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["title"] = "Bloqueado",
+        });
+        AssertMcpErrorCode(blockedFinanceCall, "TOOL_NOT_AVAILABLE_IN_ROUTE");
+
+        // 4) Empty pantry inventory returns onboardingHint (wait briefly if Core->Pantry RabbitMQ sync still in flight)
+        JsonDocument? invDoc = null;
+        for (var i = 0; i < 40; i++)
+        {
+            var doc = await ReadJsonResourceAsync(pantryAgent, $"pantry://workspaces/{workspaceId}/inventory");
+            if (!doc.RootElement.TryGetProperty("error", out _))
+            {
+                invDoc = doc;
+                break;
+            }
+
+            doc.Dispose();
+            await Task.Delay(150);
+        }
+
+        invDoc.ShouldNotBeNull();
+        invDoc.RootElement.GetProperty("onboardingHint").GetString().ShouldNotBeNullOrWhiteSpace();
+        invDoc.RootElement.GetProperty("isFinanceEnabled").GetBoolean().ShouldBeTrue();
+        invDoc.Dispose();
+
+        // 5) Upsert pantry items + add to shopping list
+        var upsert = await pantryAgent.CallToolAsync("upsert_pantry_items", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["operations"] = new object[]
+            {
+                new { action = "UPSERT", name = "Leche", stockLevel = "LOW", isEssential = true, onShoppingList = true, shoppingListNote = "Pack de 6" },
+                new { action = "UPSERT", name = "Aceite de oliva", stockLevel = "HIGH", isEssential = true },
+            },
+        });
+        upsert.IsError.ShouldNotBe(true);
+
+        // 6) Start an in-progress shopping trip, buy Leche + Pan -> removes Leche from shopping list & sets HIGH atomically
+        var startTrip = await pantryAgent.CallToolAsync("manage_shopping_trip", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["action"] = "START",
+            ["title"] = "Compra Mercadona E2E",
+            ["storeName"] = "Mercadona",
+            ["items"] = new object[]
+            {
+                new { name = "Leche", lineAmount = 6.00m, expiresOn = "2027-02-01" },
+                new { name = "Pan", lineAmount = 1.50m },
+            },
+        });
+        startTrip.IsError.ShouldNotBe(true);
+        var startJson = ExtractStructuredJson(startTrip);
+        var tripId = startJson.RootElement.GetProperty("trip").GetProperty("tripId").GetString()!;
+        startJson.Dispose();
+
+        using (var shoppingMid = await ReadJsonResourceAsync(pantryAgent, $"pantry://workspaces/{workspaceId}/shopping"))
+        {
+            shoppingMid.RootElement.GetProperty("shoppingList").GetArrayLength().ShouldBe(0);
+            shoppingMid.RootElement.GetProperty("inProgressTrips").GetArrayLength().ShouldBe(1);
+        }
+
+        // 7) Completing without payerAccount on 2-member workspace returns [PAYER_ACCOUNT_REQUIRED]
+        var missingPayer = await pantryAgent.CallToolAsync("manage_shopping_trip", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["action"] = "COMPLETE",
+            ["tripId"] = tripId,
+            ["totalAmount"] = 64.50m,
+        });
+        AssertMcpErrorCode(missingPayer, "PAYER_ACCOUNT_REQUIRED");
+
+        // 8) Complete with payerAccount=anaId -> real Pantry Outbox -> RabbitMQ -> Finance Inbox creates Expense!
+        var completed = await pantryAgent.CallToolAsync("manage_shopping_trip", new Dictionary<string, object?>
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(),
+            ["workspaceId"] = workspaceId.ToString(),
+            ["action"] = "COMPLETE",
+            ["tripId"] = tripId,
+            ["totalAmount"] = 64.50m,
+            ["payerAccount"] = anaId.ToString("D"),
+        });
+        completed.IsError.ShouldNotBe(true);
+
+        JsonDocument? ledgerDoc = null;
+        for (var i = 0; i < 40; i++)
+        {
+            var doc = await ReadJsonResourceAsync(anaMcp, $"finance://workspaces/{workspaceId}/ledger");
+            if (doc.RootElement.GetProperty("recentExpenses").EnumerateArray()
+                .Any(e => e.GetProperty("sourceRef").GetString() == $"shopping:{tripId}"))
+            {
+                ledgerDoc = doc;
+                break;
+            }
+
+            doc.Dispose();
+            await Task.Delay(200);
+        }
+
+        ledgerDoc.ShouldNotBeNull();
+        ledgerDoc.Dispose();
+    }
+
+    private static JsonDocument ExtractStructuredJson(CallToolResult result)
+    {
+        var text = result.Content.OfType<TextContentBlock>().Single().Text;
+        var start = text.IndexOf("```json", StringComparison.Ordinal);
+        start.ShouldBeGreaterThanOrEqualTo(0);
+        var jsonStart = text.IndexOf('\n', start) + 1;
+        var jsonEnd = text.IndexOf("```", jsonStart, StringComparison.Ordinal);
+        var json = text[jsonStart..jsonEnd].Trim();
+        return JsonDocument.Parse(json);
     }
 
     private static void AssertMcpErrorCode(CallToolResult result, string expectedCode)

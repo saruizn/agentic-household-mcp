@@ -82,7 +82,18 @@ Manages single-currency rules (ISO-4217), default split weights (`EQUAL`/`WEIGHT
 | **Tool** | `record_settlement` | Records `Member → Member` settlements, `Member → SHARED_POOL` contributions, or pool refunds. |
 | **Tool** | `manage_recurring_expenses` | Creates, updates, pauses, resumes, deletes, or triggers due (`RUN_DUE`) recurring rules. |
 
-> **Gateway Discovery & Phase 2 Roadmap:** On `/mcp` in `Progressive` mode, `Gateway` also surfaces `open_module_context` when dormant enabled modules exist (`ADR-0005`). **Phase 2:** `Pantry.*` module emitting `ShoppingTripCompleted` → `Finance` for automatic grocery expense booking.
+### Module 3 — Pantry (`Pantry.*`)
+Manages unified household products (`HouseholdItem` with qualitative stock `HIGH`/`LOW`/`OUT`/`UNCLEAR`, `isEssential`, optional `expiresOn`, and shopping list state/notes) and in-progress or completed shopping trips (`ShoppingTrip` → `ShoppingTripItem`) that atomically update pantry stock, clear bought items from the shopping list, and publish `ShoppingTripCompleted` → `Finance` via Outbox/Inbox when `FINANCE` is enabled.
+
+| Type | Identifier | Responsibility |
+|---|---|---|
+| **Resource** | `pantry://workspaces/{workspaceId}/inventory` | Qualitative pantry inventory, expiration & essential-stock alerts, Finance status, and empty-pantry onboarding hint. |
+| **Resource** | `pantry://workspaces/{workspaceId}/shopping` | Active shopping list (`onShoppingList=true` + notes), in-progress trips (`IN_PROGRESS`), and recent trips. |
+| **Tool** | `upsert_pantry_items` | Batch create/update/archive household items directly in the pantry (without requiring a shopping trip). |
+| **Tool** | `manage_shopping_list` | Batch `ADD`/`REMOVE`/`CLEAR_LIST` on the shopping list (auto-creating missing items as `UNCLEAR`). |
+| **Tool** | `manage_shopping_trip` | `START`, `ADD_ITEMS` (removes bought items from list & sets `HIGH` atomically), `COMPLETE` (publishes `ShoppingTripCompleted` → `Finance`), and `CANCEL`. |
+
+> **Gateway Discovery (`ADR-0005`):** On `/mcp` in `Progressive` mode, `Gateway` starts with 4 Core tools + `open_module_context` when dormant enabled modules exist, unlocking `Finance` or `Pantry` on demand with `notifications/tools/list_changed`, alongside direct sub-agent routes `/mcp/core`, `/mcp/finance`, and `/mcp/pantry`.
 
 ---
 
@@ -97,14 +108,14 @@ This repository is monitored and evaluated by the companion repo-agnostic contro
 
 ## Testing Strategy & Living Regression Ledger
 
-Strict compilation (`TreatWarningsAsErrors=true`, `Nullable=enable`, `AnalysisLevel=latest-recommended`) backed by an **88-test** 4-tier automated pyramid on `main` (continuously grown from live LLM evaluations — see the **[Testing & Agentic Evaluation Ledger](docs/testing-evolution.md)**):
+Strict compilation (`TreatWarningsAsErrors=true`, `Nullable=enable`, `AnalysisLevel=latest-recommended`) backed by a **100-test** 4-tier automated pyramid on `main` (continuously grown from live LLM evaluations — see the **[Testing & Agentic Evaluation Ledger](docs/testing-evolution.md)**):
 
 | Tier | Filter | Tests on `main` | Stack | Coverage |
 |---|---|---:|---|---|
-| **1. Unit** | `Category=Unit` | **65** | xUnit + Shouldly | Domain invariants, zero-sum `SHARED_POOL` accounting, RBAC & last-`LINKED`-admin guards, strict named-enum & ISO-4217 validation, out-of-order consumer idempotency, *largest remainder* rounding, state machines, validators, JWT security guards, atomic actor+workspace-scoped idempotency & collision recovery, mediator behaviors, `ModuleCatalog`, and Gateway dynamic discovery / session disclosure / route scoping. |
-| **2. Architecture** | `Category=Architecture` | **7** | `NetArchTest` | Zero infra deps in `*.Domain`, zero EF Core in `*.Application`, zero cross-module references. |
-| **3. Integration** | `Category=Integration` | **6** | `Testcontainers` + `WebApplicationFactory` | Real PostgreSQL migrations, `Outbox → RabbitMQ → Inbox` delivery, idempotency replay. |
-| **4. End-to-End MCP** | `Category=E2E` | **10** | Multi-host + `McpClient` + JWT | Full `Gateway /mcp` contract across all 14 Core & Finance use cases, negative/RBAC paths, per-user module visibility, progressive session disclosure (`notifications/tools/list_changed`), and segmented `/mcp/core` & `/mcp/finance` routes. |
+| **1. Unit** | `Category=Unit` | **72** | xUnit + Shouldly | Domain invariants across Core, Finance & Pantry (`HouseholdItem`, `ShoppingTrip`, `SHARED_POOL`, RBAC, ISO-4217, out-of-order consumers, *largest remainder* rounding, JWT guards, idempotency, `ModuleCatalog`, and Gateway dynamic discovery). |
+| **2. Architecture** | `Category=Architecture` | **8** | `NetArchTest` | Zero infra deps in `*.Domain`, zero EF Core in `*.Application`, zero cross-module references across `Core`, `Finance`, `Pantry`, and `Gateway`. |
+| **3. Integration** | `Category=Integration` | **9** | `Testcontainers` + `WebApplicationFactory` | Real PostgreSQL migrations (`coredb`, `financedb`, `pantrydb`), `Outbox → RabbitMQ → Inbox` delivery, idempotency replay. |
+| **4. End-to-End MCP** | `Category=E2E` | **11** | Multi-host + `McpClient` + JWT | Full `Gateway /mcp` & `/mcp/{module}` contract across Core, Finance & Pantry, progressive session disclosure (`notifications/tools/list_changed`), and real cross-module `Pantry → RabbitMQ → Finance` booking. |
 
 > **Why live LLM evals matter:** During our first clean multi-actor run with `google/gemini-4-hydrogen`, the simulator exposed a **real cross-tenant `idempotencyKey` collision bug** (LLMs reuse predictable UUIDs across users) and a **`SHARED_POOL` tool-UX ambiguity** — both fixed and permanently locked down as deterministic regression tests. Full latency telemetry (`13–150 ms` warm MCP vs. `97.1%` LLM inference) and test-growth history are tracked in [docs/testing-evolution.md](docs/testing-evolution.md).
 

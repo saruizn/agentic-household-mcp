@@ -10,6 +10,7 @@
     <ProjectReference Include="..\..\src\BuildingBlocks\BuildingBlocks.Infrastructure\BuildingBlocks.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\Modules\Core\Core.Host\Core.Host.csproj" />
     <ProjectReference Include="..\..\src\Modules\Finance\Finance.Host\Finance.Host.csproj" />
+    <ProjectReference Include="..\..\src\Modules\Pantry\Pantry.Host\Pantry.Host.csproj" />
     <ProjectReference Include="..\..\src\Gateway\Gateway.csproj" />
   </ItemGroup>
 

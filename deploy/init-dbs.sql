@@ -1,2 +1,3 @@
 CREATE DATABASE coredb;
 CREATE DATABASE financedb;
+CREATE DATABASE pantrydb;

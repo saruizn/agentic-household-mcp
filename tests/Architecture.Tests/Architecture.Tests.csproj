@@ -19,6 +19,10 @@
     <ProjectReference Include="..\..\src\Modules\Finance\Finance.Application\Finance.Application.csproj" />
     <ProjectReference Include="..\..\src\Modules\Finance\Finance.Infrastructure\Finance.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\Modules\Finance\Finance.Host\Finance.Host.csproj" />
+    <ProjectReference Include="..\..\src\Modules\Pantry\Pantry.Domain\Pantry.Domain.csproj" />
+    <ProjectReference Include="..\..\src\Modules\Pantry\Pantry.Application\Pantry.Application.csproj" />
+    <ProjectReference Include="..\..\src\Modules\Pantry\Pantry.Infrastructure\Pantry.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\Modules\Pantry\Pantry.Host\Pantry.Host.csproj" />
     <ProjectReference Include="..\..\src\Gateway\Gateway.csproj" />
   </ItemGroup>
 

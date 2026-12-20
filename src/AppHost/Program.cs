@@ -5,6 +5,7 @@ var postgres = builder.AddPostgres("postgres")
 
 var coreDb = postgres.AddDatabase("coredb");
 var financeDb = postgres.AddDatabase("financedb");
+var pantryDb = postgres.AddDatabase("pantrydb");
 
 var messaging = builder.AddRabbitMQ("messaging")
     .WithManagementPlugin();
@@ -21,11 +22,19 @@ var financeHost = builder.AddDotnetProject("finance-host", "../Modules/Finance/F
     .WithReference(messaging)
     .WaitFor(messaging);
 
+var pantryHost = builder.AddDotnetProject("pantry-host", "../Modules/Pantry/Pantry.Host/Pantry.Host.csproj")
+    .WithReference(pantryDb)
+    .WaitFor(pantryDb)
+    .WithReference(messaging)
+    .WaitFor(messaging);
+
 builder.AddDotnetProject("gateway", "../Gateway/Gateway.csproj")
     .WithReference(coreHost)
     .WaitFor(coreHost)
     .WithReference(financeHost)
     .WaitFor(financeHost)
+    .WithReference(pantryHost)
+    .WaitFor(pantryHost)
     .WithExternalHttpEndpoints();
 
 builder.Build().Run();
