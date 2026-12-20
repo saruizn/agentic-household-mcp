@@ -86,6 +86,15 @@ builder.Services.Configure<McpFederationOptions>(options =>
             McpPath = "/mcp",
             EntryResourceUriTemplate = ModuleCatalog.FindByName(ModuleNames.Finance)?.EntryResourceUriTemplate,
         });
+        options.Backends.Add(new McpBackendTarget
+        {
+            Name = "pantry",
+            ModuleName = ModuleNames.Pantry,
+            BaseAddress = builder.Configuration["Services:pantry-host:http:0"] ?? "http://pantry-host",
+            UriScheme = "pantry",
+            McpPath = "/mcp",
+            EntryResourceUriTemplate = ModuleCatalog.FindByName(ModuleNames.Pantry)?.EntryResourceUriTemplate,
+        });
     }
 });
 

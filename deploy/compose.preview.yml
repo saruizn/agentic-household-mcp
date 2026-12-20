@@ -64,6 +64,26 @@ services:
       rabbitmq:
         condition: service_healthy
 
+  pantry-host:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.host
+      args:
+        PROJECT_PATH: src/Modules/Pantry/Pantry.Host/Pantry.Host.csproj
+        ENTRY_DLL: Pantry.Host.dll
+    environment:
+      ASPNETCORE_ENVIRONMENT: Preview
+      ConnectionStrings__pantrydb: Host=postgres;Database=pantrydb;Username=postgres;Password=${POSTGRES_PASSWORD:-postgres}
+      ConnectionStrings__messaging: amqp://guest:guest@rabbitmq:5672
+      Database__AutoMigrate: "true"
+      Messaging__EnableWorkers: "true"
+      Jwt__SigningKey: ${JWT_SIGNING_KEY:-agentic-household-dev-signing-key-change-in-production-32bytes!}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
   gateway:
     build:
       context: ..
@@ -85,8 +105,14 @@ services:
       McpFederation__Backends__1__BaseAddress: http://finance-host:8080
       McpFederation__Backends__1__UriScheme: finance
       McpFederation__Backends__1__McpPath: /mcp
+      McpFederation__Backends__2__Name: pantry
+      McpFederation__Backends__2__BaseAddress: http://pantry-host:8080
+      McpFederation__Backends__2__UriScheme: pantry
+      McpFederation__Backends__2__McpPath: /mcp
       ReverseProxy__Clusters__coreCluster__Destinations__coreHost__Address: http://core-host:8080
       ReverseProxy__Clusters__financeCluster__Destinations__financeHost__Address: http://finance-host:8080
+      ReverseProxy__Clusters__pantryCluster__Destinations__pantryHost__Address: http://pantry-host:8080
     depends_on:
       - core-host
       - finance-host
+      - pantry-host

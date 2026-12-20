@@ -76,7 +76,8 @@ public sealed class SolutionArchitectureTests
             typeof(Core.Application.Features.CreateWorkspace.CreateWorkspaceCommand).Assembly,
             typeof(Core.Infrastructure.Persistence.CoreDbContext).Assembly,
             typeof(Core.Host.Mcp.CoreMcpTools).Assembly,
-            otherModulePrefix: "Finance");
+            "Finance",
+            "Pantry");
     }
 
     [Fact]
@@ -87,7 +88,20 @@ public sealed class SolutionArchitectureTests
             typeof(Finance.Application.Features.RecordExpense.RecordExpenseCommand).Assembly,
             typeof(Finance.Infrastructure.Persistence.FinanceDbContext).Assembly,
             typeof(Finance.Host.Mcp.FinanceMcpTools).Assembly,
-            otherModulePrefix: "Core");
+            "Core",
+            "Pantry");
+    }
+
+    [Fact]
+    public void PantryModuleShouldMaintainStrictLayerAndModuleIsolation()
+    {
+        AssertModuleLayerIsolation(
+            typeof(Pantry.Domain.HouseholdItem).Assembly,
+            typeof(Pantry.Application.Features.UpsertPantryItems.UpsertPantryItemsCommand).Assembly,
+            typeof(Pantry.Infrastructure.Persistence.PantryDbContext).Assembly,
+            typeof(Pantry.Host.Mcp.PantryMcpTools).Assembly,
+            "Core",
+            "Finance");
     }
 
     [Fact]
@@ -100,6 +114,7 @@ public sealed class SolutionArchitectureTests
             .HaveDependencyOnAny(
                 "Core",
                 "Finance",
+                "Pantry",
                 "Microsoft.EntityFrameworkCore",
                 "Npgsql",
                 "RabbitMQ")
@@ -115,6 +130,7 @@ public sealed class SolutionArchitectureTests
         {
             typeof(Core.Application.Features.CreateWorkspace.CreateWorkspaceCommand).Assembly,
             typeof(Finance.Application.Features.RecordExpense.RecordExpenseCommand).Assembly,
+            typeof(Pantry.Application.Features.UpsertPantryItems.UpsertPantryItemsCommand).Assembly,
         };
 
         foreach (var asm in assemblies)
@@ -135,36 +151,44 @@ public sealed class SolutionArchitectureTests
         Assembly applicationAssembly,
         Assembly infrastructureAssembly,
         Assembly hostAssembly,
-        string otherModulePrefix)
+        params string[] otherModulePrefixes)
     {
+        var domainForbidden = new List<string>
+        {
+            applicationAssembly.GetName().Name!,
+            infrastructureAssembly.GetName().Name!,
+            hostAssembly.GetName().Name!,
+            "Microsoft.EntityFrameworkCore",
+            "Npgsql",
+            "RabbitMQ",
+            "FluentValidation",
+            "Microsoft.AspNetCore",
+            "ModelContextProtocol",
+        };
+        domainForbidden.AddRange(otherModulePrefixes);
+
         var domainCheck = Types.InAssembly(domainAssembly)
             .ShouldNot()
-            .HaveDependencyOnAny(
-                applicationAssembly.GetName().Name!,
-                infrastructureAssembly.GetName().Name!,
-                hostAssembly.GetName().Name!,
-                otherModulePrefix,
-                "Microsoft.EntityFrameworkCore",
-                "Npgsql",
-                "RabbitMQ",
-                "FluentValidation",
-                "Microsoft.AspNetCore",
-                "ModelContextProtocol")
+            .HaveDependencyOnAny(domainForbidden.ToArray())
             .GetResult();
 
         domainCheck.IsSuccessful.ShouldBeTrue(FormatFailingTypes(domainCheck));
 
+        var appForbidden = new List<string>
+        {
+            infrastructureAssembly.GetName().Name!,
+            hostAssembly.GetName().Name!,
+            "Microsoft.EntityFrameworkCore",
+            "Npgsql",
+            "RabbitMQ",
+            "Microsoft.AspNetCore",
+            "ModelContextProtocol",
+        };
+        appForbidden.AddRange(otherModulePrefixes);
+
         var appCheck = Types.InAssembly(applicationAssembly)
             .ShouldNot()
-            .HaveDependencyOnAny(
-                infrastructureAssembly.GetName().Name!,
-                hostAssembly.GetName().Name!,
-                otherModulePrefix,
-                "Microsoft.EntityFrameworkCore",
-                "Npgsql",
-                "RabbitMQ",
-                "Microsoft.AspNetCore",
-                "ModelContextProtocol")
+            .HaveDependencyOnAny(appForbidden.ToArray())
             .GetResult();
 
         appCheck.IsSuccessful.ShouldBeTrue(FormatFailingTypes(appCheck));
@@ -174,7 +198,7 @@ public sealed class SolutionArchitectureTests
         {
             var crossModuleCheck = Types.InAssembly(asm)
                 .ShouldNot()
-                .HaveDependencyOn(otherModulePrefix)
+                .HaveDependencyOnAny(otherModulePrefixes)
                 .GetResult();
 
             crossModuleCheck.IsSuccessful.ShouldBeTrue(
